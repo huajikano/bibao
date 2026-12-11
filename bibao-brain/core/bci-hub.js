@@ -15,6 +15,8 @@
  *  - 所有动作先写审计，再执行；失败也留痕。
  */
 
+import { safeErrorMessage } from './redact.js'
+
 export const CAPABILITIES = Object.freeze({
   SENSE_VISION: 'sense.vision',
   SENSE_AUDIO: 'sense.audio',
@@ -98,11 +100,21 @@ export class BciHub {
     const adapter = this.get(id)
     if (!adapter) return { ok: false, reason: 'unknown-adapter' }
     if (!adapter.sense) return { ok: false, reason: 'sense-unsupported' }
+    if (signal?.aborted) {
+      this._audit({ kind: 'sense', adapter: adapter.id, ok: false, reason: 'aborted' })
+      return {
+        ok: false,
+        adapter: adapter.id,
+        channel: String(adapter.meta?.channel ?? ''),
+        reason: 'sense-aborted',
+        error: 'sense aborted',
+      }
+    }
     const controller = new AbortController()
+    const limit = Math.max(100, Math.min(90_000, Number(timeoutMs) || 15_000))
     let timer
     let onAbort
     try {
-      const limit = Math.max(100, Math.min(90_000, Number(timeoutMs) || 15_000))
       const data = await Promise.race([
         Promise.resolve().then(() => adapter.sense(payload, { signal: controller.signal })),
         new Promise((_, reject) => {
@@ -119,8 +131,7 @@ export class BciHub {
               error.code = 'BCI_ABORTED'
               reject(error)
             }
-            if (signal.aborted) onAbort()
-            else signal.addEventListener('abort', onAbort, { once: true })
+            signal.addEventListener('abort', onAbort, { once: true })
           }
         }),
       ])
@@ -141,7 +152,7 @@ export class BciHub {
         adapter: adapter.id,
         channel: String(adapter.meta?.channel ?? ''),
         reason: timeout ? 'sense-timeout' : aborted ? 'sense-aborted' : 'sense-failed',
-        error: timeout ? `适配器 ${adapter.id} 超过 ${Math.round(timeoutMs / 1000)} 秒没有返回` : String(error?.message ?? error).slice(0, 120),
+        error: timeout ? `适配器 ${adapter.id} 超过 ${Math.max(1, Math.round(limit / 1000))} 秒没有返回` : safeErrorMessage(error, 120),
       }
     } finally {
       clearTimeout(timer)
@@ -152,8 +163,9 @@ export class BciHub {
   /**
    * 受控动作。action = { type, ...payload }。
    * 默认全部拒绝；只有 policy.actuation=true 且适配器非只读时才可能通过。
+   * 支持 timeoutMs / signal 超时取消，以及 intent.rollback 失败自动回滚与审计。
    */
-  async act(id, action = {}, { confirmed = false } = {}) {
+  async act(id, action = {}, { confirmed = false, timeoutMs = 15_000, signal, intent = null } = {}) {
     const adapter = this.get(id)
     const type = String(action?.type ?? '')
     const base = { adapter: String(id), type }
@@ -168,18 +180,98 @@ export class BciHub {
     if (!adapter.capabilities.includes(capability)) {
       return { ok: false, ...base, reason: 'capability-missing', capability }
     }
+    if (signal?.aborted) {
+      this._audit({ kind: 'act', ...base, ok: false, reason: 'act-aborted' })
+      return { ok: false, ...base, reason: 'act-aborted', error: 'act aborted' }
+    }
     if (!this._allow(adapter.id)) {
       this._audit({ kind: 'act', ...base, ok: false, reason: 'rate-limited' })
       return { ok: false, ...base, reason: 'rate-limited' }
     }
 
+    const intentMeta =
+      intent && typeof intent === 'object'
+        ? {
+            reason: String(intent.reason ?? '').slice(0, 80),
+            target: String(intent.target ?? '').slice(0, 80),
+          }
+        : null
+
+    const controller = new AbortController()
+    const limit = Math.max(20, Math.min(60_000, Number(timeoutMs) || 15_000))
+    let timer
+    let onAbort
     try {
-      const data = await adapter.act(action, { confirmed })
-      this._audit({ kind: 'act', ...base, ok: true })
+      const data = await Promise.race([
+        Promise.resolve().then(() => adapter.act(action, { confirmed, signal: controller.signal, intent: intentMeta })),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            const error = new Error('act timeout')
+            error.code = 'BCI_ACT_TIMEOUT'
+            controller.abort(error)
+            reject(error)
+          }, limit)
+          if (signal) {
+            onAbort = () => {
+              controller.abort(signal.reason)
+              const error = new Error('act aborted')
+              error.code = 'BCI_ACT_ABORTED'
+              reject(error)
+            }
+            signal.addEventListener('abort', onAbort, { once: true })
+          }
+        }),
+      ])
+      this._audit({ kind: 'act', ...base, ok: true, ...(intentMeta ? { intent: intentMeta } : {}) })
       return { ok: true, ...base, data }
     } catch (error) {
-      this._audit({ kind: 'act', ...base, ok: false, error: String(error?.message ?? error).slice(0, 120) })
-      return { ok: false, ...base, reason: 'act-failed', error: String(error?.message ?? error).slice(0, 120) }
+      const timeout = error?.code === 'BCI_ACT_TIMEOUT'
+      const aborted = error?.code === 'BCI_ACT_ABORTED'
+      const reason = timeout ? 'act-timeout' : aborted ? 'act-aborted' : 'act-failed'
+      const safeErr = timeout
+        ? `动作 ${adapter.id}/${type} 超过 ${Math.max(1, Math.round(limit / 1000))} 秒未完成`
+        : safeErrorMessage(error, 140)
+
+      let rollbackAttempted = false
+      let rollbackOk = false
+      if (typeof intent?.rollback === 'function') {
+        rollbackAttempted = true
+        let rt = null
+        try {
+          await Promise.race([
+            Promise.resolve().then(() => intent.rollback({ action, error })),
+            new Promise((_, reject) => {
+              rt = setTimeout(() => reject(new Error('rollback timeout')), 5000)
+              if (typeof rt.unref === 'function') rt.unref()
+            }),
+          ])
+          rollbackOk = true
+        } catch {
+          rollbackOk = false
+        } finally {
+          if (rt) clearTimeout(rt)
+        }
+      }
+
+      this._audit({
+        kind: 'act',
+        ...base,
+        ok: false,
+        reason,
+        error: safeErr,
+        ...(intentMeta ? { intent: intentMeta } : {}),
+        ...(rollbackAttempted ? { rollbackOk } : {}),
+      })
+      return {
+        ok: false,
+        ...base,
+        reason,
+        error: safeErr,
+        ...(rollbackAttempted ? { rollbackOk } : {}),
+      }
+    } finally {
+      clearTimeout(timer)
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort)
     }
   }
 
@@ -259,11 +351,16 @@ export function handsAdapter(actions = {}) {
     kind: 'actuator',
     capabilities: [CAPABILITIES.ACT_POINTER, CAPABILITIES.ACT_KEYBOARD],
     readOnly: false,
-    act: async (action = {}) => {
+    act: async (action = {}, context = {}) => {
       const type = String(action.type ?? '')
-      const handler = actions[type] ?? actions[type.split('.').at(-1)]
+      const leaf = type.split('.').at(-1)
+      const handler = Object.hasOwn(actions, type)
+        ? actions[type]
+        : Object.hasOwn(actions, leaf)
+          ? actions[leaf]
+          : null
       if (typeof handler !== 'function') throw new Error(`no handler for ${type}`)
-      return handler(action)
+      return handler(action, context)
     },
     meta: { mode: 'actuation', channel: '', note: '默认禁用；需要在 policy 里显式打开 actuation' },
   }

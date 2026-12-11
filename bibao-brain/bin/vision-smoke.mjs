@@ -7,7 +7,14 @@ import { createVision } from '../core/vision.js'
 const results = []
 const check = (name, ok, detail = '') => results.push({ name, ok, detail })
 const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
+let authHits = 0
 const server = createServer((req, res) => {
+  if (req.url?.startsWith('/auth-fail')) {
+    authHits += 1
+    res.writeHead(401, { 'content-type': 'application/json' })
+    res.end('{"error":"invalid Bearer sk-secret1234567890abcdef"}')
+    return
+  }
   res.writeHead(200, { 'content-type': req.url?.startsWith('/sse') ? 'text/event-stream' : 'application/json' })
   if (req.url?.startsWith('/sse')) {
     res.end('data: {"choices":[{"delta":{"content":"红色"}}]}\n\ndata: [DONE]\n\n')
@@ -43,6 +50,61 @@ await assert.rejects(
 check('超限 data URL 在发请求前被拒绝', true)
 await assert.rejects(() => concatenated.describe('data:text/plain;base64,SGVsbG8='), /data URL 无效/)
 check('非图片 data URL 被拒绝', true)
+
+// 远程 SSRF 拦截（回环与内网）
+await assert.rejects(() => concatenated.describe('http://127.0.0.1:8080/a.png'), /拒绝内网|地址不允许|不允许/)
+await assert.rejects(() => concatenated.describe('http://192.168.1.10/a.png'), /拒绝内网|地址不允许|不允许/)
+check('视觉远程图拒绝回环与内网 SSRF 地址', true)
+
+// 远程假图魔数校验 + 流式超 8MB 拦截
+const origFetch = globalThis.fetch
+globalThis.fetch = async (input, init) => {
+  const url = String(typeof input === 'string' || input instanceof URL ? input : input.url)
+  if (url === 'https://img.example.test/fake.png') {
+    return new Response(Buffer.from('<html>not an image</html>'), { headers: { 'content-type': 'image/png' } })
+  }
+  if (url === 'https://img.example.test/huge.png') {
+    const chunk = Buffer.alloc(1024 * 1024, 0x41)
+    let sent = 0
+    const stream = new ReadableStream({
+      pull(controller) {
+        if (sent >= 9) { controller.close(); return }
+        sent += 1
+        controller.enqueue(chunk)
+      },
+    })
+    return new Response(stream, { headers: { 'content-type': 'image/png' } })
+  }
+  return origFetch(input, init)
+}
+try {
+  await assert.rejects(() => concatenated.describe('https://img.example.test/fake.png'), /格式不受支持|不是有效图片/)
+  check('伪造 Content-Type 的假图被魔数校验拒绝', true)
+  await assert.rejects(() => concatenated.describe('https://img.example.test/huge.png'), /图片太大/)
+  check('超 8 MB 流式图片在读完前被中断拒绝', true)
+} finally {
+  globalThis.fetch = origFetch
+}
+
+// 401 鉴权失败冷却退避 + 错误脱敏
+const authBad = createVision({ ...shared, baseURL: `http://127.0.0.1:${port}/auth-fail`, authCooldownMs: 60_000 })
+let firstAuthErr = ''
+try {
+  await authBad.describe(png, { prompt: '测冷却1' })
+} catch (err) {
+  firstAuthErr = String(err?.message ?? '')
+}
+let secondAuthErr = ''
+try {
+  await authBad.describe(png, { prompt: '测冷却2' })
+} catch (err) {
+  secondAuthErr = String(err?.message ?? '')
+}
+check(
+  '401 错误脱敏并进入冷却退避不再重复请求上游',
+  authHits === 1 && !firstAuthErr.includes('sk-secret1234567890') && /冷却/.test(secondAuthErr),
+  `hits=${authHits} err1=${firstAuthErr} err2=${secondAuthErr}`,
+)
 
 server.closeAllConnections?.()
 await new Promise((resolve) => server.close(resolve))

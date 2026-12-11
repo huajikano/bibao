@@ -16,7 +16,7 @@ export class GroupAttentionFunnel {
     this.social = social
     this.interests = interests
     this.userName = userName
-    this.nicknames = ['比宝', userName, '知遥', '遥遥']
+    this.nicknames = ['比宝', userName, '知遥', '遥遥'].filter((name) => typeof name === 'string' && name.trim())
     this.groups = new Map()
     this.pending = new Map()
     this.log = []
@@ -45,6 +45,13 @@ export class GroupAttentionFunnel {
       buffer: [],
       lastActivityAt: 0,
       lastEscalatedAt: 0,
+    }
+    if (!group.pinned && group.layer === 'foveal') {
+      if (this.fovealId && this.fovealId !== group.id) {
+        const old = this.groups.get(this.fovealId)
+        if (old && !old.pinned && old.layer === 'foveal') old.layer = 'peripheral'
+      }
+      this.fovealId = group.id
     }
     this.groups.set(group.id, group)
     return group
@@ -102,18 +109,37 @@ export class GroupAttentionFunnel {
       this.pending.set(key, { key, firstAt: now, lastAt: now, texts: [message.text], message })
       return { buffered: true, count: 1, dueAt: now + DEBOUNCE.slidingMs, reason: '防抖滑窗开启' }
     }
+    existing.texts.push(message.text)
+    existing.lastAt = now
+    const mergedImages = [...(existing.message.images ?? []), ...(message.images ?? [])].slice(0, 3)
+    const mergedQuotedImages = [...(existing.message.quotedImages ?? []), ...(message.quotedImages ?? [])].slice(0, 2)
+    const mergedFiles = [...(existing.message.files ?? []), ...(message.files ?? [])].slice(0, 3)
+    const mergedRecords = [...(existing.message.records ?? []), ...(message.records ?? [])].slice(0, 3)
+    const mergedForwardIds = [...new Set([...(existing.message.forwardIds ?? []), ...(message.forwardIds ?? [])])].slice(0, 3)
+    const mergedForwardSummary = [...(existing.message.forwardSummary ?? []), ...(message.forwardSummary ?? [])].slice(0, 8)
+    existing.message = {
+      ...existing.message,
+      text: existing.texts.join(' '),
+      atMe: Boolean(existing.message.atMe || message.atMe),
+      messageId: message.messageId ?? existing.message.messageId,
+      replyId: message.replyId || existing.message.replyId || '',
+      quote: message.quote ?? existing.message.quote ?? null,
+      images: mergedImages,
+      quotedImages: mergedQuotedImages,
+      files: mergedFiles,
+      records: mergedRecords,
+      forwardIds: mergedForwardIds,
+      forwardSummary: mergedForwardSummary,
+    }
+    this.stats.debounced += 1
     const age = now - existing.firstAt
     if (age >= DEBOUNCE.capMs) {
       return { buffered: false, force: true, count: existing.texts.length, dueAt: now, reason: '已达 8s 上限，强制结算' }
     }
-    existing.texts.push(message.text)
-    existing.lastAt = now
-    existing.message = { ...existing.message, text: existing.texts.join(' ') }
-    this.stats.debounced += 1
     return {
       buffered: true,
       count: existing.texts.length,
-      dueAt: existing.firstAt + DEBOUNCE.capMs,
+      dueAt: Math.min(now + DEBOUNCE.slidingMs, existing.firstAt + DEBOUNCE.capMs),
       reason: `合并第 ${existing.texts.length} 条碎片`,
     }
   }
@@ -202,6 +228,7 @@ export class GroupAttentionFunnel {
       senderName: message.senderName ?? message.senderId ?? '',
       text: message.text,
       atMe: Boolean(message.atMe),
+      messageId: message.messageId ?? null,
     })
     if (group.buffer.length > 8) group.buffer = group.buffer.slice(-8)
 

@@ -1,5 +1,53 @@
 # 更新记录
 
+## 1.0.0
+
+保持仅 snowluma（OneBot 11 / QQ）、零外部依赖轻量化与拟人认知内核不变，全面完善「感官、嘴、手与工业级外设工程」。
+
+### 感官（Senses · 仅 snowluma）
+
+- 新增 `core/onebot-quote.js`：支持 QQ 引用回复（`reply`）与多层嵌套合并转发（`forward`）递归展开（限 3 跳、防循环、3 秒超时静默降级）；引用比宝自己的旧消息自动识别为 `atMe`。
+- `core/snowluma.js` 扩展消息段解析：保留文件（`file`）文件名与语音（`record`）标记，过滤 QQ 管家系统号（`2854196310`）；防抖合并多条碎片时保留图片、`atMe` 与最新 `messageId`。
+- 真机 QQ 图片即时视觉理解：私聊与引用照片在开启视觉模型时单次看图并带入当轮对话，与群表情包观察共享进行中的视觉结果，不重复花钱。
+- `core/onebot-ws-server.js` 补齐 RFC 6455 分片文本帧（`FIN=0` / `opcode=0x0`）重组与控制帧（ping/pong）插播，解决大消息被分片丢弃的风险。
+
+### 嘴（Mouth · 仅 snowluma）
+
+- `sendGroup` / `sendPrivate` 向后兼容扩展 `replyTo` 与 `atUserId`，并补充标准 `sendRecord` 能力位；发送前自动过滤纯空白气泡。
+- 群聊保持真人克制：仅在防抖/思考期间有他人插话导致原消息不再是最后一条时，只在第一条气泡挂 `reply`；私聊与后续气泡不机械引用。
+- 新增 `core/session-lock.js`：按会话（群/私聊）串行化感知、回复与主动分享投递，防止并发消息导致气泡交叉乱序。
+
+### 手（Hands · 动作皮层安全加固与修复）
+
+- `bin/hands-server.ps1` 与 `core/input.js` / `core/hands.js` 增加本机回环 Token 鉴权（`BIBAO_HANDS_TOKEN` 或 `~/.dsh/bibao/hands-token`）、`shot` 截图路径严格沙盒至 `screens` 目录（拒绝 `..`、重解析点、NTFS ADS 与非图片后缀）、虚拟屏幕坐标校验钳制与 `SendKeys` 单次长度限制。
+- `core/bci-hub.js` 的 `act()` 新增 `timeoutMs`/`signal` 超时取消、`intent` 审计与失败自动 `rollback`；安全默认仍保持 `actuation: false`、`requireConfirmation: true`。
+- 修复 `index.js` `runAuto()` 中 `cards` 像素坐标被二次乘以屏幕宽高且丢失 `cost` 的缺陷，并新增 `screens/` 旧截图自动清理（默认保留最近 10 张）。
+
+### 工业级外设工程
+
+- 新增 `core/redact.js`：统一脱敏 `Bearer`、API Key、Query token、`sk-*`、`ghp_*` 等敏感凭据，接入 `snowluma-log.jsonl`、`openai.js`、`vision.js` 与 `bci-hub.js`；日志超过 5 MB 自动轮转 `.prev`。
+- `core/vision.js` 加固：远程图片下载改为流式 8 MB 硬上限 + 图片魔数校验 + 拒绝内网/回环 SSRF 地址；`createDshVision` 补齐 `signal` 透传；上游 HTTP 401/402/403 自动进入 5 分钟冷却退避。
+- `core/knowledge.js` 零依赖升级为轻量 BM25（带中文停用词表）+ `core/embed.js` 词法向量余弦 + RRF 融合排序，保留自然翻书提示词形态。
+
+### 供应商配置与「设置 → 比宝」界面优化
+
+- 修复「按逻辑分配」无法用 DSH 模型分配视觉、选回「继承默认 / 未设置」不生效、切换自定义供应商默认模型被覆盖回第一个模型，以及删除自定义供应商时视觉引用未清理的缺陷。
+- 新增 `POST /suppliers/test` 供应商连通性探活，支持一键测试 DSH 与自定义端点；修复 `POST /llm/use-vendor` 残留旧 DSH 配置，以及主路径两处误调用未定义 `perceiveImage` 的运行时错误。
+- 重构「供应商」页：自动预载已分配 DSH 来源的模型列表、默认隐藏未启用来源（可勾选展开）、支持「待应用」标记与「应用全部改动」、自定义供应商表单点击「编辑」自动展开并补回模型列表与设为默认勾选，视觉行新增内联「测看图」按钮。
+- 重构「设置 → 比宝」界面：顶栏实时显示 QQ 连接状态（反向/正向 WS）、版本标签与可点击降级诊断胶囊；12 个标签页按功能分组；设置页改为单吸顶保存栏、5 条核心逻辑中文摘要、snowluma 双列开关与可折叠高级正向连接项、双列行为调节滑杆与可折叠传记编辑器，并修复保存设置时误覆盖 `llm.profiles` 或丢弃主动分享开关的问题。
+
+### 深度审计安全与稳定性加固
+
+- 修复默认「脑内」页内 `LoopMap` 误用 React hooks 导致 DSH 双 React 副本崩溃的隐患（已改为纯 class 组件，并用 `Boundary` 隔离各标签页，渲染冒烟强制禁止 hooks）。
+- 修复 `POST /snowluma/toggle` 落盘时丢弃自定义供应商、API Key 与 `configDir` 的数据丢失缺陷，并在 `persistedSettings()` 中补齐 `configDir`；补齐全部配置/供应商/视觉路由的 `await boot()` 与控制台 `DELETE` 支持。
+- 修复「切回本地布洛卡」对自定义供应商与逻辑级 DSH 无效、`POST /vendors (makeDefault)` 残留旧 DSH 配置、`DELETE /vendors` 残留孤儿 `model`、`SensesPanel` 保存 DSH 视觉报 400、`FriendsPanel` `powerFear` 0–1 / 0–100 量纲错位、`OwnerPanel` 轮询竞态覆盖编辑、`TRANSFER_PRIVATE_GOSSIP` 误发进群、`/snowluma/test-ws` 吞掉已存 Token 及 URL 泄露 Token、以及吸顶保存栏遮挡标签栏与 `.bb-field`/`.bb-toast` 样式错位。
+- 加固底层外设：视觉 SSRF 拦截 IPv4-mapped IPv6 / `::` / 尾点 `localhost.` 与 DNS 内网解析且不误杀 `fcdn`/`fc2` 域名；`hands-server.ps1` 改为无 Token 默认拒绝（fail-closed）、转义 `SendKeys` 元字符、修复 0/1 窗口 JSON 数组与 GDI+ 释放；`onebot-ws-server.js` 补齐握手异常兜底、RFC 6455 控制帧校验与 `listen()` 失败重试；`group.js` 8s 防抖上限不再丢失触发消息；`knowledge.js` 保留紧贴标题的 Markdown 正文与嵌套 JSON 并原子切换索引；`redactDeep` 防循环引用与深层泄密；`bci-hub.js` 预取消 signal 不触发动作且防原型属性调用；`onebot-quote.js` 支持负 int32 ID 与内联转发节点。
+
+### 验证
+
+- 全量 54 套 smoke 套件（含新增 13 项 `audit-regression-smoke`、15 项 `supplier-assign-smoke` 与强制零 hooks 的 `render-smoke`）与 21 项 `humanity-check` 全部通过；Host 49/49，Render 12 标签 0 failure。
+- 重新构建 `bibao.tgz`，解包后关键回归全部通过。
+
 ## 0.19.4
 
 本版针对 0.19.3 后的全面审计结果做了健壮性与隐私修复。

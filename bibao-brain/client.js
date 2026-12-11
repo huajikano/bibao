@@ -402,9 +402,9 @@ window.__ModuleLoader__.load({
     }
 
     async function request(pathname, options = {}) {
-      // 某些链路会把 POST 的 body 丢掉，所以同一份 JSON 再塞进查询串，Host 两边都认
+      // 某些链路会把 POST 的 body 丢掉，所以同一份 JSON 再塞进查询串，Host 两边都认；敏感接口绝不进 URL
       let url = `${API}${pathname}`
-      const queryPayloadAllowed = options.method === 'POST' && typeof options.body === 'string' && options.body.length <= 1500 && !/^\/(?:settings|vendors|suppliers|llm|vision|biography)/.test(pathname)
+      const queryPayloadAllowed = options.method === 'POST' && typeof options.body === 'string' && options.body.length <= 1500 && !/^\/(?:settings|vendors|suppliers|llm|vision|biography|snowluma)/.test(pathname)
       if (queryPayloadAllowed) {
         url += `${url.includes('?') ? '&' : '?'}payload=${encodeURIComponent(options.body)}`
       }
@@ -561,84 +561,128 @@ window.__ModuleLoader__.load({
       ]
     }
 
-    function LoopMap({ stages, t, snap }) {
-      const map = {}
-      for (const stage of stages ?? []) map[stage.key] = stage
-      const [phase, setPhase] = useState(0)
-      const anyActive = RING.some((node) => ACTIVE_STATUS.has(map[node.key]?.status))
-      useEffect(() => {
-        if (anyActive) return undefined
-        // 静息态也保持一条缓慢的默认网络扫描，不是一张死图
-        const timer = setInterval(() => setPhase((value) => (value + 1) % RING.length), 1400)
-        if (typeof timer.unref === 'function') timer.unref()
-        return () => clearInterval(timer)
-      }, [anyActive])
-      const nodes = RING.map((node, index) => ({
-        ...node,
-        index,
-        stage: map[node.key] ?? null,
-        active: ACTIVE_STATUS.has(map[node.key]?.status),
-        scanning: !anyActive && index === phase,
-      }))
-      const path = nodes.map((node, index) => `${index ? 'L' : 'M'} ${node.x} ${node.y}`).join(' ') + ' Z'
-      const speed = Math.max(2.8, 5.8 - Number(snap?.neuro?.arousal ?? 0.2) * 3)
-      return h(
-        'div',
-        { className: 'bb-loopWrap' },
-        h(
-          'svg',
-          {
-            viewBox: '0 0 340 260',
-            className: 'bb-loop',
-            role: 'img',
-            'aria-label': '认知环路',
-          },
-          h('path', { id: 'bb-loop-path', d: path, fill: 'none', stroke: 'none' }),
+    // 必须用 class 组件（禁止 hooks），避免 DSH 双 React 副本下默认「脑内」页崩溃
+    class LoopMap extends React.Component {
+      constructor(props) {
+        super(props)
+        this.state = { phase: 0 }
+        this.timer = null
+      }
+
+      _anyActive(stages) {
+        const map = {}
+        for (const stage of stages ?? []) map[stage.key] = stage
+        return RING.some((node) => ACTIVE_STATUS.has(map[node.key]?.status))
+      }
+
+      _syncTimer() {
+        const active = this._anyActive(this.props.stages)
+        if (active) {
+          if (this.timer) {
+            clearInterval(this.timer)
+            this.timer = null
+          }
+          return
+        }
+        if (!this.timer) {
+          // 静息态也保持一条缓慢的默认网络扫描，不是一张死图
+          this.timer = setInterval(() => {
+            if (this.alive) this.setState((prev) => ({ phase: (prev.phase + 1) % RING.length }))
+          }, 1400)
+          if (typeof this.timer.unref === 'function') this.timer.unref()
+        }
+      }
+
+      componentDidMount() {
+        this.alive = true
+        this._syncTimer()
+      }
+
+      componentDidUpdate() {
+        this._syncTimer()
+      }
+
+      componentWillUnmount() {
+        this.alive = false
+        if (this.timer) {
+          clearInterval(this.timer)
+          this.timer = null
+        }
+      }
+
+      render() {
+        const { stages, t, snap } = this.props
+        const { phase } = this.state
+        const map = {}
+        for (const stage of stages ?? []) map[stage.key] = stage
+        const anyActive = RING.some((node) => ACTIVE_STATUS.has(map[node.key]?.status))
+        const nodes = RING.map((node, index) => ({
+          ...node,
+          index,
+          stage: map[node.key] ?? null,
+          active: ACTIVE_STATUS.has(map[node.key]?.status),
+          scanning: !anyActive && index === phase,
+        }))
+        const path = nodes.map((node, index) => `${index ? 'L' : 'M'} ${node.x} ${node.y}`).join(' ') + ' Z'
+        const speed = Math.max(2.8, 5.8 - Number(snap?.neuro?.arousal ?? 0.2) * 3)
+        return h(
+          'div',
+          { className: 'bb-loopWrap' },
           h(
-            'circle',
-            { r: 2.8, className: 'bb-loopPulse' },
-            h('animateMotion', { dur: `${speed.toFixed(1)}s`, repeatCount: 'indefinite' }, h('mpath', { href: '#bb-loop-path' })),
-          ),
-          nodes.map((node, index) => {
-            const next = nodes[(index + 1) % nodes.length]
-            return h('line', {
-              key: `edge-${node.key}`,
-              x1: node.x,
-              y1: node.y,
-              x2: next.x,
-              y2: next.y,
-              className: `bb-edge${node.active || next.active ? ' is-active' : ''}${node.scanning || next.scanning ? ' is-scanning' : ''}`,
-            })
-          }),
-          nodes.map((node) =>
+            'svg',
+            {
+              viewBox: '0 0 340 260',
+              className: 'bb-loop',
+              role: 'img',
+              'aria-label': '认知环路',
+            },
+            h('path', { id: 'bb-loop-path', d: path, fill: 'none', stroke: 'none' }),
             h(
-              'g',
-              { key: node.key, className: `bb-node${node.active ? ' is-active' : ''}${node.scanning ? ' is-scanning' : ''}` },
-              h('rect', {
-                x: node.x - 46,
-                y: node.y - 19,
-                width: 92,
-                height: 38,
-                rx: 12,
-                className: 'bb-nodeShape',
-              }),
+              'circle',
+              { r: 2.8, className: 'bb-loopPulse' },
+              h('animateMotion', { dur: `${speed.toFixed(1)}s`, repeatCount: 'indefinite' }, h('mpath', { href: '#bb-loop-path' })),
+            ),
+            nodes.map((node, index) => {
+              const next = nodes[(index + 1) % nodes.length]
+              return h('line', {
+                key: `edge-${node.key}`,
+                x1: node.x,
+                y1: node.y,
+                x2: next.x,
+                y2: next.y,
+                className: `bb-edge${node.active || next.active ? ' is-active' : ''}${node.scanning || next.scanning ? ' is-scanning' : ''}`,
+              })
+            }),
+            nodes.map((node) =>
               h(
-                'text',
-                { x: node.x, y: node.y + 4, className: 'bb-nodeText', textAnchor: 'middle' },
-                t(node.labelKey),
+                'g',
+                { key: node.key, className: `bb-node${node.active ? ' is-active' : ''}${node.scanning ? ' is-scanning' : ''}` },
+                h('rect', {
+                  x: node.x - 46,
+                  y: node.y - 19,
+                  width: 92,
+                  height: 38,
+                  rx: 12,
+                  className: 'bb-nodeShape',
+                }),
+                h(
+                  'text',
+                  { x: node.x, y: node.y + 4, className: 'bb-nodeText', textAnchor: 'middle' },
+                  t(node.labelKey),
+                ),
+                node.stage?.status === 'blocked' || node.stage?.status === 'skip'
+                  ? h('circle', { cx: node.x + 34, cy: node.y - 10, r: 2.6, className: 'bb-nodeDot is-off' })
+                  : null,
               ),
-              node.stage?.status === 'blocked' || node.stage?.status === 'skip'
-                ? h('circle', { cx: node.x + 34, cy: node.y - 10, r: 2.6, className: 'bb-nodeDot is-off' })
-                : null,
             ),
           ),
-        ),
-        h(
-          'div',
-          { className: 'bb-muted' },
-          anyActive ? `当前环路：${stages.filter((stage) => ACTIVE_STATUS.has(stage.status)).map((stage) => t(`stage${RING.findIndex((node) => node.key === stage.key) + 1}`)).filter(Boolean).join(' → ') || '运行中'}` : '静息态：默认网络扫描（未点火）',
-        ),
-      )
+          h(
+            'div',
+            { className: 'bb-muted' },
+            anyActive ? `当前环路：${stages.filter((stage) => ACTIVE_STATUS.has(stage.status)).map((stage) => t(`stage${RING.findIndex((node) => node.key === stage.key) + 1}`)).filter(Boolean).join(' → ') || '运行中'}` : '静息态：默认网络扫描（未点火）',
+          ),
+        )
+      }
     }
 
     /* ------------------------------------------------------------------ */
@@ -2584,7 +2628,7 @@ window.__ModuleLoader__.load({
             ),
           ),
           error ? h('div', { className: 'bb-error' }, error) : null,
-          note ? h('div', { className: 'bb-chip good' }, note) : null,
+          note ? h('div', { className: `bb-chip ${/失败|错误/.test(note) ? 'bad' : 'good'}` }, note) : null,
 
           section === 'model'
             ? h(
@@ -2816,6 +2860,7 @@ window.__ModuleLoader__.load({
           pickNote: '',
           // 供应商账本（像 cc-switch：先集中填好，各处只挑供应商）
           vendorForm: { id: '', name: '', baseURL: '', apiKey: '', models: '', makeDefault: false },
+          vendorFormOpen: false,
           vendorBusy: '',
           vendorNote: '',
           // 供应商页：按来源缓存的模型列表与选中的模型
@@ -2824,6 +2869,12 @@ window.__ModuleLoader__.load({
           supplierBusy: '',
           supplierNote: '',
           supplierQuery: '',
+          supplierShowInactive: false,
+          supplierTesting: '',
+          supplierTestNote: {},
+          visionTestBusy: false,
+          visionTestNote: '',
+          settingsDirty: false,
           assign: {},
         }
         this.timers = []
@@ -2858,6 +2909,10 @@ window.__ModuleLoader__.load({
         this.renderSuppliers = this.renderSuppliers.bind(this)
         this.loadSupplierModels = this.loadSupplierModels.bind(this)
         this.assignSupplier = this.assignSupplier.bind(this)
+        this.testSupplier = this.testSupplier.bind(this)
+        this.testVisionQuick = this.testVisionQuick.bind(this)
+        this.applyAllAssign = this.applyAllAssign.bind(this)
+        this.preloadAssignedModels = this.preloadAssignedModels.bind(this)
       }
 
       componentDidMount() {
@@ -2944,15 +2999,16 @@ window.__ModuleLoader__.load({
           }
         }
         this.setState({
+          settingsDirty: false,
           form: {
             baseURL: cfg.baseURL ?? '',
             model: cfg.model ?? '',
             apiKey: '',
             profiles,
-            httpBase: snow.httpBase || '',
+            httpBase: snow.savedHttpBase ?? '',
             configDir: snow.configDir || '',
             httpToken: '',
-            wsUrl: snow.wsUrl || '',
+            wsUrl: snow.savedWsUrl ?? '',
             wsToken: '',
             allowGroups: (snow.allowGroups ?? []).join(','),
             allowPrivate: Boolean(snow.allowPrivate),
@@ -2962,6 +3018,7 @@ window.__ModuleLoader__.load({
             pokeReact: snow.pokeReact !== false,
             pokeReply: snow.pokeReply !== false,
             pokeBack: snow.pokeBack === true,
+            outreachEnabled: Boolean(snap.outreach?.enabled),
             tuning: {
               memoryStrength: Number(snap.tuning?.memoryStrength ?? 1),
               talkativeness: Number(snap.tuning?.talkativeness ?? 1),
@@ -2970,8 +3027,12 @@ window.__ModuleLoader__.load({
         })
       }
 
-      setField(patch) {
-        this.setState((prev) => ({ form: { ...prev.form, ...patch } }))
+      setField(patch, dirty = true) {
+        this.setState((prev) => ({
+          settingsDirty: dirty ? true : prev.settingsDirty,
+          note: dirty ? '' : prev.note,
+          form: { ...prev.form, ...patch },
+        }))
       }
 
       setProfile(name, patch) {
@@ -2994,7 +3055,6 @@ window.__ModuleLoader__.load({
           const current = providers.find((row) => row.provider === active.provider)
           const provider = this.state.pickProvider || (current ? current.provider : (providers[0]?.provider ?? ''))
           this.setState({ catalog: data, catalogError: '', catalogLoading: false, pickProvider: provider })
-          await this.loadModelsFor(provider, active.model || '')
         } catch (error) {
           if (this.alive) this.setState({ catalogError: `读取 DSH 模型目录失败：${error.message}`, catalogLoading: false })
         }
@@ -3047,6 +3107,7 @@ window.__ModuleLoader__.load({
       editVendor(row) {
         this.setState({
           vendorNote: '',
+          vendorFormOpen: Boolean(row),
           vendorForm: {
             id: row?.id ?? '',
             name: row?.name ?? '',
@@ -3064,6 +3125,10 @@ window.__ModuleLoader__.load({
           this.setState({ vendorNote: '先填个名字' })
           return
         }
+        if (!form.baseURL.trim()) {
+          this.setState({ vendorNote: '先填 baseURL（以 http:// 或 https:// 开头）' })
+          return
+        }
         this.setState({ vendorBusy: 'save', vendorNote: '' })
         try {
           const data = await request('/vendors', {
@@ -3078,12 +3143,16 @@ window.__ModuleLoader__.load({
             }),
           })
           if (!this.alive) return
+          const savedId = data.vendor?.id || ''
+          const needFetch = savedId && !(data.vendor?.models?.length)
           this.setState({
             snap: data.snapshot,
             vendorBusy: '',
-            vendorNote: data.snapshot?.llmConfig?.vendor ? '已保存，并设为默认供应商' : '已保存',
+            vendorFormOpen: false,
+            vendorNote: needFetch ? '已保存，正在自动拉取模型…' : form.makeDefault ? '已保存并设为默认供应商' : '已保存',
             vendorForm: { id: '', name: '', baseURL: '', apiKey: '', models: '', makeDefault: false },
           })
+          if (needFetch) void this.loadSupplierModels('custom', savedId)
         } catch (error) {
           if (this.alive) this.setState({ vendorBusy: '', vendorNote: `保存失败：${error.message}` })
         }
@@ -3094,7 +3163,20 @@ window.__ModuleLoader__.load({
         try {
           const data = await request('/vendors', { method: 'DELETE', body: JSON.stringify({ id }) })
           if (!this.alive) return
-          this.setState({ snap: data.snapshot, vendorBusy: '', vendorNote: '已删除', vendorForm: { id: '', name: '', baseURL: '', apiKey: '', models: '', makeDefault: false } })
+          this.setState((prev) => {
+            const nextAssign = {}
+            for (const [scope, pick] of Object.entries(prev.assign ?? {})) {
+              if (!(pick?.source === 'custom' && pick?.id === id)) nextAssign[scope] = pick
+            }
+            return {
+              snap: data.snapshot,
+              assign: nextAssign,
+              vendorBusy: '',
+              vendorFormOpen: false,
+              vendorNote: '已删除',
+              vendorForm: { id: '', name: '', baseURL: '', apiKey: '', models: '', makeDefault: false },
+            }
+          })
         } catch (error) {
           if (this.alive) this.setState({ vendorBusy: '', vendorNote: `删除失败：${error.message}` })
         }
@@ -3109,6 +3191,7 @@ window.__ModuleLoader__.load({
             snap: data.snapshot,
             vendorBusy: '',
             vendorNote: scope === 'all' ? '已套用到全部认知逻辑' : '已设为默认供应商',
+            assign: {},
           })
           this.syncForm(data.snapshot)
         } catch (error) {
@@ -3118,17 +3201,43 @@ window.__ModuleLoader__.load({
 
       /* ---- 供应商页 ---------------------------------------------------- */
 
+      preloadAssignedModels(snap = this.state.snap, { force = false } = {}) {
+        if (!snap) return
+        const ids = new Set()
+        if (snap.llmConfig?.provider) ids.add(snap.llmConfig.provider)
+        if (snap.vision?.provider) ids.add(snap.vision.provider)
+        for (const row of snap.llmConfig?.profiles ?? []) {
+          if (row.dsh && row.provider) ids.add(row.provider)
+        }
+        for (const id of ids) {
+          if (force) void this.loadSupplierModels('dsh', id)
+          else void this.ensureModels('dsh', id)
+        }
+      }
+
       async loadSupplierModels(source, id) {
         const key = `${source}:${id}`
         this.setState((prev) => ({ supplierModels: { ...prev.supplierModels, [key]: { loading: true, models: [], note: '' } } }))
         try {
           const data = await request('/suppliers/models', { method: 'POST', body: JSON.stringify({ source, id }) })
           if (!this.alive) return
-          this.setState((prev) => ({
-            supplierModels: { ...prev.supplierModels, [key]: { loading: false, models: data.models ?? [], note: data.note ?? '' } },
-            supplierPick: { ...prev.supplierPick, [key]: prev.supplierPick?.[key] || (data.models?.[0]?.id ?? '') },
-            snap: data.vendors ? { ...prev.snap, llmConfig: { ...(prev.snap?.llmConfig ?? {}), vendors: data.vendors } } : prev.snap,
-          }))
+          const ids = (data.models ?? [])
+            .map((m) => (typeof m === 'string' ? m : (m?.id ?? '')))
+            .filter((v) => typeof v === 'string' && v.trim())
+          const firstId = ids[0] ?? ''
+          this.setState((prev) => {
+            const currentModel = source === 'dsh' && prev.snap?.llmConfig?.provider === id
+              ? (prev.snap?.llmConfig?.dshModel || '')
+              : source === 'custom' && prev.snap?.llmConfig?.vendor === id
+                ? (prev.snap?.llmConfig?.model || '')
+                : ''
+            const preferred = prev.supplierPick?.[key] || (currentModel && ids.includes(currentModel) ? currentModel : firstId)
+            return {
+              supplierModels: { ...prev.supplierModels, [key]: { loading: false, models: data.models ?? [], note: data.note ?? '' } },
+              supplierPick: { ...prev.supplierPick, [key]: preferred },
+              snap: data.vendors ? { ...prev.snap, llmConfig: { ...(prev.snap?.llmConfig ?? {}), vendors: data.vendors } } : prev.snap,
+            }
+          })
         } catch (error) {
           if (this.alive) {
             this.setState((prev) => ({
@@ -3138,9 +3247,52 @@ window.__ModuleLoader__.load({
         }
       }
 
-      async assignSupplier(source, id, scope) {
+      async testSupplier(source, id) {
         const key = `${source}:${id}`
-        const model = this.state.supplierPick?.[key] || ''
+        this.setState({ supplierTesting: key })
+        try {
+          const data = await request('/suppliers/test', { method: 'POST', body: JSON.stringify({ source, id }) })
+          if (!this.alive) return
+          this.setState((prev) => ({
+            supplierTesting: '',
+            supplierTestNote: { ...prev.supplierTestNote, [key]: { ok: true, text: data.note || `连通（${data.latencyMs ?? 0}ms）` } },
+          }))
+        } catch (error) {
+          if (this.alive) {
+            this.setState((prev) => ({
+              supplierTesting: '',
+              supplierTestNote: { ...prev.supplierTestNote, [key]: { ok: false, text: error.message } },
+            }))
+          }
+        }
+      }
+
+      async testVisionQuick() {
+        this.setState({ visionTestBusy: true, visionTestNote: '' })
+        try {
+          const data = await request('/vision/test', { method: 'POST', body: '{}' })
+          if (!this.alive) return
+          this.setState({ visionTestBusy: false, visionTestNote: `看图正常：${String(data.text ?? '').slice(0, 40)}` })
+        } catch (error) {
+          if (this.alive) this.setState({ visionTestBusy: false, visionTestNote: `看图失败：${error.message}` })
+        }
+      }
+
+      async assignSupplier(source, id, scope, explicitModel = '') {
+        const key = `${source}:${id}`
+        const models = this.modelsOf(source, id)
+        const snap = this.state.snap
+        const currentDefaultModel =
+          source === 'custom' && snap?.llmConfig?.vendor === id
+            ? (snap.llmConfig?.model || '')
+            : source === 'dsh' && snap?.llmConfig?.provider === id
+              ? (snap.llmConfig?.dshModel || '')
+              : ''
+        const model = explicitModel || this.state.supplierPick?.[key] || currentDefaultModel || models[0] || ''
+        if (source === 'custom' && !model) {
+          this.setState({ supplierNote: '应用失败：这个自定义供应商还没有模型，请先「获取/刷新模型」或在编辑里填写' })
+          return
+        }
         this.setState({ supplierBusy: `${key}:${scope}`, supplierNote: '' })
         try {
           const data = await request('/suppliers/assign', { method: 'POST', body: JSON.stringify({ source, id, model, scope }) })
@@ -3148,9 +3300,9 @@ window.__ModuleLoader__.load({
           this.setState({
             snap: data.snapshot,
             supplierBusy: '',
+            assign: {},
             supplierNote: scope === 'all' ? '已套用到全部认知逻辑' : scope === 'vision' ? '已设为视觉模型' : '已设为默认',
           })
-          if (scope !== 'vision') this.syncForm(data.snapshot)
         } catch (error) {
           if (this.alive) this.setState({ supplierBusy: '', supplierNote: `应用失败：${error.message}` })
         }
@@ -3165,10 +3317,11 @@ window.__ModuleLoader__.load({
         if (scope === 'default') {
           const vendor = snap.llmConfig?.vendor
           const provider = snap.llmConfig?.provider
+          const vRow = vendor ? vendors.find((row) => row.id === vendor) : null
           return {
             source: vendor ? 'custom' : provider ? 'dsh' : '',
             id: vendor || provider || '',
-            model: vendor ? '' : snap.llmConfig?.dshModel || '',
+            model: vendor ? (snap.llmConfig?.model || vRow?.models?.[0] || '') : (snap.llmConfig?.dshModel || ''),
           }
         }
         if (scope === 'vision') {
@@ -3183,6 +3336,27 @@ window.__ModuleLoader__.load({
         if (row.dsh && row.provider) return { source: 'dsh', id: row.provider, model: row.model || row.resolvedModel || '' }
         if (row.vendor) return { source: 'custom', id: row.vendor, model: row.model || row.resolvedModel || '' }
         return { source: '', id: '', model: '' }
+      }
+
+      currentAssignedLabel(scope, snap) {
+        const vendors = snap.llmConfig?.vendors ?? []
+        const vendorName = (id) => vendors.find((row) => row.id === id)?.name ?? id
+        const dshName = (id) => (this.state.catalog?.providers ?? []).find((row) => row.provider === id)?.displayName || id
+        if (scope === 'default') {
+          if (snap.llmConfig?.vendor) return `${vendorName(snap.llmConfig.vendor)} · ${snap.llmConfig.model || vendors.find((v) => v.id === snap.llmConfig.vendor)?.models?.[0] || '默认'}`
+          if (snap.llmConfig?.provider) return `${dshName(snap.llmConfig.provider)} · ${snap.llmConfig.dshModel || '默认'}`
+          return '未设置（走本地布洛卡）'
+        }
+        if (scope === 'vision') {
+          const v = snap.vision ?? {}
+          if (v.vendor) return `${vendorName(v.vendor)} · ${v.effectiveModel || v.model || '默认'}`
+          if (v.provider) return `${dshName(v.provider)} · ${v.effectiveModel || v.model || '默认'}`
+          return v.effectiveModel ? `直连 · ${v.effectiveModel}` : '未配置'
+        }
+        const row = (snap.llmConfig?.profiles ?? []).find((item) => item.name === scope) ?? {}
+        if (row.dsh && row.provider) return `${dshName(row.provider)} · ${row.model || row.resolvedModel}`
+        if (row.vendor) return `${vendorName(row.vendor)} · ${row.model || row.resolvedModel}`
+        return row.resolvedModel ? `继承默认（${row.resolvedModel}）` : '继承默认'
       }
 
       setAssign(scope, patch) {
@@ -3220,39 +3394,88 @@ window.__ModuleLoader__.load({
         await this.loadSupplierModels('dsh', id)
       }
 
-      async applyAssign(scope) {
+      async applyAssign(scope, { silent = false } = {}) {
         const pick = this.assignOf(scope, this.state.snap)
-        if (!pick.source || !pick.id) {
-          this.setState({ supplierNote: '先选来源' })
-          return
+        const clearing = !pick.source || !pick.id
+        if (clearing && scope === 'default') {
+          const msg = '应用失败：默认来源不能为空，请先选一个来源'
+          if (!silent) this.setState({ supplierNote: msg })
+          return { ok: false, error: msg }
         }
-        const model = pick.model || (this.modelsOf(pick.source, pick.id)[0] ?? '')
-        if (!model) {
-          this.setState({ supplierNote: '这个来源还没有模型，先点「读取模型」' })
-          return
+        let model = ''
+        if (!clearing) {
+          model = pick.model || (this.modelsOf(pick.source, pick.id)[0] ?? '')
+          if (!model && pick.source === 'custom') {
+            const msg = '应用失败：这个自定义供应商还没有模型，请先「获取/刷新模型」或在编辑里填写'
+            if (!silent) this.setState({ supplierNote: msg })
+            return { ok: false, error: msg }
+          }
         }
-        this.setState({ supplierBusy: scope, supplierNote: '' })
+        this.setState({ supplierBusy: scope, ...(silent ? {} : { supplierNote: '' }) })
         try {
           const data = await request('/suppliers/assign', {
             method: 'POST',
-            body: JSON.stringify({ source: pick.source, id: pick.id, model, scope }),
+            body: JSON.stringify(clearing ? { clear: true, source: '', id: '', model: '', scope } : { source: pick.source, id: pick.id, model, scope }),
           })
-          if (!this.alive) return
-          this.setState({ snap: data.snapshot, supplierBusy: '', supplierNote: '已应用到 ' + (scope === 'default' ? '默认' : scope === 'vision' ? '视觉' : (LOGIC_META.find((m) => m.name === scope)?.label ?? scope)) })
-          if (scope !== 'vision') this.syncForm(data.snapshot)
+          if (!this.alive) return { ok: false, error: 'unmounted' }
+          const label = scope === 'default' ? '默认' : scope === 'vision' ? '视觉' : (LOGIC_META.find((m) => m.name === scope)?.label ?? scope)
+          this.setState((prev) => {
+            const nextAssign = { ...(prev.assign ?? {}) }
+            delete nextAssign[scope]
+            return {
+              snap: data.snapshot,
+              assign: nextAssign,
+              supplierBusy: '',
+              ...(silent ? {} : { supplierNote: clearing ? `${label}已恢复${scope === 'vision' ? '未配置' : '继承默认'}` : `已应用到 ${label}` }),
+            }
+          })
+          return { ok: true, label }
         } catch (error) {
-          if (this.alive) this.setState({ supplierBusy: '', supplierNote: '应用失败：' + error.message })
+          const msg = '应用失败：' + error.message
+          if (this.alive) this.setState({ supplierBusy: '', ...(silent ? {} : { supplierNote: msg }) })
+          return { ok: false, error: msg }
         }
+      }
+
+      async applyAllAssign() {
+        const scopes = Object.keys(this.state.assign ?? {})
+        if (!scopes.length) return
+        let okCount = 0
+        const errors = []
+        for (const scope of scopes) {
+          const res = await this.applyAssign(scope, { silent: true })
+          if (res?.ok) okCount += 1
+          else if (res?.error && res.error !== 'unmounted') errors.push(`${scope}: ${res.error.replace(/^应用失败：/, '')}`)
+        }
+        if (!this.alive) return
+        this.setState({
+          supplierNote: errors.length
+            ? `应用失败（成功 ${okCount}/${scopes.length}）：${errors.join('；')}`
+            : `已全部应用（共 ${okCount} 项）`,
+        })
       }
 
       renderAssignRow(scope, label, hint, snap, options) {
         const pick = this.assignOf(scope, snap)
-        const models = this.modelsOf(pick.source, pick.id)
+        const dirty = Boolean(this.state.assign?.[scope])
+        const fetched = this.modelsOf(pick.source, pick.id)
+        const models = pick.model && !fetched.includes(pick.model) ? [pick.model, ...fetched] : fetched
+        const entry = pick.source === 'dsh' && pick.id ? this.state.supplierModels?.['dsh:' + pick.id] : null
+        const loadingModels = Boolean(entry?.loading)
         const busy = this.state.supplierBusy === scope
+        const activeDsh = options.dsh.filter((row) => row.active !== false || (pick.source === 'dsh' && pick.id === row.provider))
+        const inactiveDsh = this.state.supplierShowInactive ? options.dsh.filter((row) => row.active === false && !(pick.source === 'dsh' && pick.id === row.provider)) : []
+        const missingPickedDsh = pick.source === 'dsh' && pick.id && !activeDsh.some((row) => row.provider === pick.id) && !inactiveDsh.some((row) => row.provider === pick.id)
         return h(
           'div',
-          { key: scope, className: 'bb-assignRow' },
-          h('div', { className: 'bb-assignName' }, h('strong', {}, label), hint ? h('span', { className: 'bb-muted' }, hint) : null),
+          { key: scope, className: `bb-assignRow${dirty ? ' is-dirty' : ''}` },
+          h(
+            'div',
+            { className: 'bb-assignName' },
+            h('div', { className: 'bb-inline' }, h('strong', {}, label), dirty ? h(Chip, { children: '待应用', tone: 'warn' }) : null),
+            h('span', { className: 'bb-muted' }, this.currentAssignedLabel(scope, snap)),
+            hint ? h('span', { className: 'bb-assignHint' }, hint) : null,
+          ),
           h(
             'div',
             { className: 'bb-assignControls' },
@@ -3269,13 +3492,20 @@ window.__ModuleLoader__.load({
                   }
                   const [source, ...rest] = value.split(':')
                   const id = rest.join(':')
-                  this.setAssign(scope, { source, id, model: '' })
+                  const known = this.modelsOf(source, id)
+                  this.setAssign(scope, { source, id, model: known[0] ?? '' })
                   void this.ensureModels(source, id)
                 },
               },
               h('option', { value: '' }, scope === 'default' || scope === 'vision' ? '未设置' : '继承默认'),
-              options.dsh.length
-                ? h('optgroup', { label: 'DSH 已登录' }, options.dsh.map((row) => h('option', { key: 'dsh:' + row.provider, value: 'dsh:' + row.provider }, row.displayName || row.provider)))
+              missingPickedDsh
+                ? h('option', { key: 'dsh-fallback:' + pick.id, value: 'dsh:' + pick.id }, `DSH · ${pick.id}`)
+                : null,
+              activeDsh.length
+                ? h('optgroup', { label: 'DSH 已登录' }, activeDsh.map((row) => h('option', { key: 'dsh:' + row.provider, value: 'dsh:' + row.provider }, row.displayName || row.provider)))
+                : null,
+              inactiveDsh.length
+                ? h('optgroup', { label: 'DSH 未启用' }, inactiveDsh.map((row) => h('option', { key: 'dsh:' + row.provider, value: 'dsh:' + row.provider }, `${row.displayName || row.provider}（未启用）`)))
                 : null,
               options.vendors.length
                 ? h('optgroup', { label: '自定义供应商' }, options.vendors.map((row) => h('option', { key: 'custom:' + row.id, value: 'custom:' + row.id }, row.name)))
@@ -3286,115 +3516,188 @@ window.__ModuleLoader__.load({
               {
                 className: 'bb-select',
                 value: pick.model || '',
-                disabled: !pick.source || !pick.id,
+                disabled: !pick.source || !pick.id || loadingModels,
                 onChange: (event) => this.setAssign(scope, { model: event.target.value }),
               },
-              models.length
-                ? [h('option', { key: '', value: '' }, models.length ? '默认（第一个）' : '无模型'), ...models.map((id) => h('option', { key: id, value: id }, id))]
-                : h('option', { value: '' }, pick.source === 'dsh' ? '点「读取模型」' : '无模型'),
+              loadingModels
+                ? h('option', { value: '' }, '读取模型中…')
+                : models.length
+                  ? [h('option', { key: '', value: '' }, '默认（第一个）'), ...models.map((id) => h('option', { key: id, value: id }, id))]
+                  : h('option', { value: '' }, pick.source === 'dsh' ? '点「读取模型」' : '无模型'),
             ),
-            pick.source === 'dsh'
-              ? h('button', { type: 'button', className: 'bb-btn bb-btn--tiny', onClick: async () => { await this.ensureModels('dsh', pick.id); }, }, '读取模型')
+            pick.source === 'dsh' && pick.id
+              ? h('button', { type: 'button', className: 'bb-btn bb-btn--tiny', disabled: loadingModels, onClick: () => this.loadSupplierModels('dsh', pick.id) }, loadingModels ? '读取中…' : '刷新模型')
               : null,
-            h('button', { type: 'button', className: 'bb-btn primary bb-btn--tiny', disabled: busy, onClick: () => this.applyAssign(scope) }, busy ? '应用中…' : '应用'),
+            scope === 'vision'
+              ? h('button', { type: 'button', className: 'bb-btn bb-btn--tiny', disabled: this.state.visionTestBusy, onClick: this.testVisionQuick }, this.state.visionTestBusy ? '测试中…' : '测看图')
+              : null,
+            h('button', { type: 'button', className: `bb-btn${dirty ? ' primary' : ''} bb-btn--tiny`, disabled: busy, onClick: () => this.applyAssign(scope) }, busy ? '应用中…' : '应用'),
           ),
         )
       }
 
       renderSuppliers(t, snap) {
         const vendors = snap.llmConfig?.vendors ?? []
-        const dshProviders = this.state.catalog?.providers ?? []
+        const allDsh = (this.state.catalog?.providers ?? [])
+          .slice()
+          .sort((a, b) => Number(b.active !== false) - Number(a.active !== false))
+        const activeCount = allDsh.filter((row) => row.active !== false).length
+        const baseDsh = this.state.supplierShowInactive ? allDsh : allDsh.filter((row) => row.active !== false)
         const query = (this.state.supplierQuery ?? '').trim().toLowerCase()
         const shown = query
-          ? dshProviders.filter((row) => String(row.provider).toLowerCase().includes(query) || String(row.displayName ?? '').toLowerCase().includes(query))
-          : dshProviders
-        const options = { dsh: dshProviders, vendors }
+          ? baseDsh.filter((row) => String(row.provider).toLowerCase().includes(query) || String(row.displayName ?? '').toLowerCase().includes(query))
+          : baseDsh
+        const options = { dsh: allDsh, vendors }
         const form = this.state.vendorForm
         const setVendor = (patch) => this.setState((prev) => ({ vendorForm: { ...prev.vendorForm, ...patch } }))
         const wired = LOGIC_META.filter((meta) => meta.wired !== false)
+        const dirtyCount = Object.keys(this.state.assign ?? {}).length
 
         return h(
           'div',
           { className: 'bb-stack' },
           h(
             Card,
-            { title: '按逻辑分配', hint: '每一行都能单独选供应商和模型；不选就继承默认' },
-            this.state.supplierNote ? h('div', { className: 'bb-chip good' }, this.state.supplierNote) : null,
-            this.renderAssignRow('default', '默认', '没单独指定的逻辑都用它', snap, options),
+            { title: '按逻辑分配', hint: '每条认知逻辑与视觉均可独立选 DSH 或自定义供应商；不选则继承默认' },
+            this.state.supplierNote ? h('div', { className: `bb-banner ${/失败|不能|没有|未|错误/.test(this.state.supplierNote) ? 'is-warn' : 'is-good'}` }, this.state.supplierNote) : null,
+            this.state.visionTestNote ? h('div', { className: `bb-banner ${this.state.visionTestNote.startsWith('看图正常') ? 'is-good' : 'is-warn'}` }, this.state.visionTestNote) : null,
+            this.renderAssignRow('default', '默认', '未单独指定的逻辑统一用它', snap, options),
             wired.map((meta) => this.renderAssignRow(meta.name, meta.label, meta.hint, snap, options)),
-            this.renderAssignRow('vision', '视觉', '看图用的模型（需要支持图片）', snap, options),
-            h('div', { className: 'bb-actions' },
-              h('button', { type: 'button', className: 'bb-btn bb-btn--tiny', onClick: () => this.setState({ assign: {} }) }, '重置选择'),
-              h('button', { type: 'button', className: 'bb-btn bb-btn--tiny', onClick: () => this.loadCatalog() }, '刷新供应商列表'),
+            this.renderAssignRow('vision', '视觉', '看图模型（支持 DSH 看图模型或自定义端点）', snap, options),
+            h('div', { className: 'bb-actions', style: { marginBlockStart: '10px' } },
+              dirtyCount ? h('button', { type: 'button', className: 'bb-btn primary bb-btn--tiny', disabled: Boolean(this.state.supplierBusy), onClick: this.applyAllAssign }, `应用全部改动（${dirtyCount}）`) : null,
+              dirtyCount ? h('button', { type: 'button', className: 'bb-btn bb-btn--tiny', onClick: () => this.setState({ assign: {} }) }, '撤销未保存选择') : null,
+              h('button', { type: 'button', className: 'bb-btn bb-btn--tiny', onClick: async () => { await this.loadCatalog(); this.preloadAssignedModels(this.state.snap, { force: true }) } }, '刷新供应商与模型'),
+              h('label', { className: 'bb-check', style: { marginInlineStart: 'auto' } },
+                h('input', { type: 'checkbox', checked: this.state.supplierShowInactive === true, onChange: (e) => this.setState({ supplierShowInactive: e.target.checked }) }),
+                `显示未启用来源（${allDsh.length - activeCount}）`,
+              ),
             ),
           ),
           h(
             Card,
-            { title: 'DSH 供应商', hint: '已登录的来源，选模型后可直接分配给任意逻辑' },
-            h('input', {
-              className: 'bb-input',
-              value: this.state.supplierQuery ?? '',
-              placeholder: '搜索来源名（例如 buzzidoo）',
-              onChange: (event) => this.setState({ supplierQuery: event.target.value }),
-            }),
-            h('div', { className: 'bb-muted' }, `共 ${dshProviders.length} 个来源，当前显示 ${shown.length} 个`),
-            h('div', { className: 'bb-supplierScroll' },
-              shown.map((row) => {
-                const key = 'dsh:' + row.provider
-                const entry = this.state.supplierModels?.[key]
-                return h(
-                  'div',
-                  { key, className: 'bb-supplierCompact' },
-                  h('div', { className: 'bb-supplierHead' },
-                    h('strong', {}, row.displayName || row.provider),
-                    h(Chip, { children: row.active === false ? '未启用' : '已登录', tone: row.active === false ? '' : 'good' }),
-                  ),
-                  h('div', { className: 'bb-inline bb-inline--wrap' },
-                    entry
-                      ? entry.loading
-                        ? h('span', { className: 'bb-muted' }, '读取中…')
-                        : h('span', { className: 'bb-muted' }, entry.models.length ? entry.models.map((m) => (typeof m === 'string' ? m : m?.id)).filter(Boolean).join(' / ') : (entry.note || '没有模型'))
-                      : h('button', { type: 'button', className: 'bb-btn bb-btn--tiny', onClick: () => this.loadSupplierModels('dsh', row.provider) }, '读取模型'),
-                    h('button', { type: 'button', className: 'bb-btn bb-btn--tiny', onClick: () => this.assignSupplier('dsh', row.provider, 'all') }, '全部逻辑用这个'),
-                  ),
-                )
+            { title: 'DSH 供应商', hint: `已登录 ${activeCount} 个 / 共 ${allDsh.length} 个 · 选模型后可一键分配` },
+            this.state.catalogError
+              ? h('div', { className: 'bb-banner is-warn' }, this.state.catalogError)
+              : null,
+            h('div', { className: 'bb-inline bb-inline--wrap', style: { marginBlockEnd: '8px' } },
+              h('input', {
+                className: 'bb-input',
+                value: this.state.supplierQuery ?? '',
+                placeholder: '搜索来源名（例如 buzzidoo / zcode / 讯飞）',
+                onChange: (event) => this.setState({ supplierQuery: event.target.value }),
               }),
+              h('span', { className: 'bb-muted' }, this.state.catalogLoading ? '读取中…' : `当前显示 ${shown.length} 个`),
+            ),
+            h('div', { className: 'bb-supplierScroll' },
+              this.state.catalogLoading && !allDsh.length
+                ? h('div', { className: 'bb-muted' }, '正在读取 DSH 供应商列表…')
+                : shown.length
+                ? shown.map((row) => {
+                    const key = 'dsh:' + row.provider
+                    const entry = this.state.supplierModels?.[key]
+                    const models = this.modelsOf('dsh', row.provider)
+                    const pickedModel = this.state.supplierPick?.[key] || models[0] || ''
+                    const testInfo = this.state.supplierTestNote?.[key]
+                    const testing = this.state.supplierTesting === key
+                    return h(
+                      'div',
+                      { key, className: `bb-supplierCompact${row.provider === snap.llmConfig?.provider ? ' is-current' : ''}` },
+                      h('div', { className: 'bb-supplierHead' },
+                        h('strong', {}, row.displayName || row.provider),
+                        row.displayName && row.displayName !== row.provider ? h('span', { className: 'bb-muted' }, row.provider) : null,
+                        h(Chip, { children: row.active === false ? '未启用' : '已登录', tone: row.active === false ? '' : 'good' }),
+                        row.provider === snap.llmConfig?.provider ? h(Chip, { children: '当前默认', tone: 'on' }) : null,
+                        row.provider === snap.vision?.provider ? h(Chip, { children: '当前视觉', tone: 'on' }) : null,
+                        testInfo ? h(Chip, { children: testInfo.text, tone: testInfo.ok ? 'good' : 'bad' }) : null,
+                      ),
+                      entry && !entry.loading
+                        ? h('div', { className: 'bb-muted', style: { marginBlock: '4px' } }, entry.models.length ? entry.models.map((m) => (typeof m === 'string' ? m : m?.id)).filter(Boolean).join(' / ') : (entry.note || '没有模型'))
+                        : null,
+                      h('div', { className: 'bb-inline bb-inline--wrap', style: { marginBlockStart: '6px' } },
+                        models.length
+                          ? h('select', {
+                              className: 'bb-select',
+                              value: pickedModel,
+                              onChange: (e) => this.setState((prev) => ({ supplierPick: { ...prev.supplierPick, [key]: e.target.value } })),
+                            }, models.map((id) => h('option', { key: id, value: id }, id)))
+                          : null,
+                        h('button', { type: 'button', className: 'bb-btn bb-btn--tiny', disabled: Boolean(entry?.loading), onClick: () => this.loadSupplierModels('dsh', row.provider) }, entry?.loading ? '读取中…' : entry ? '刷新模型' : '读取模型'),
+                        h('button', { type: 'button', className: 'bb-btn bb-btn--tiny', disabled: testing, onClick: () => this.testSupplier('dsh', row.provider) }, testing ? '测试中…' : '测试'),
+                        h('button', { type: 'button', className: 'bb-btn bb-btn--tiny', disabled: Boolean(this.state.supplierBusy), onClick: () => this.assignSupplier('dsh', row.provider, 'default') }, '设为默认'),
+                        h('button', { type: 'button', className: 'bb-btn primary bb-btn--tiny', disabled: Boolean(this.state.supplierBusy), onClick: () => this.assignSupplier('dsh', row.provider, 'all') }, '全部逻辑用这个'),
+                      ),
+                    )
+                  })
+                : h('div', { className: 'bb-muted' }, '没有匹配的供应商。'),
             ),
           ),
           h(
             Card,
-            { title: '自定义供应商', hint: '填一次地址和 Key，模型自动获取' },
+            { title: '自定义供应商', hint: 'OpenAI 兼容端点：填一次地址和 Key，保存后自动获取模型' },
+            this.state.vendorNote ? h('div', { className: `bb-banner ${/失败|先填|不能|错误/.test(this.state.vendorNote) ? 'is-warn' : 'is-good'}` }, this.state.vendorNote) : null,
             vendors.length
-              ? vendors.map((v) =>
-                  h('div', { key: v.id, className: 'bb-supplierCompact' },
+              ? vendors.map((v) => {
+                  const key = 'custom:' + v.id
+                  const vModels = this.modelsOf('custom', v.id)
+                  const vPick = this.state.supplierPick?.[key] || (v.id === snap.llmConfig?.vendor ? snap.llmConfig?.model : '') || vModels[0] || ''
+                  const vLoading = Boolean(this.state.supplierModels?.[key]?.loading)
+                  const testInfo = this.state.supplierTestNote?.[key]
+                  const testing = this.state.supplierTesting === key
+                  return h('div', { key: v.id, className: `bb-supplierCompact${v.id === (snap.llmConfig?.vendor ?? '') ? ' is-current' : ''}` },
                     h('div', { className: 'bb-supplierHead' },
                       h('strong', {}, v.name),
                       v.id === (snap.llmConfig?.vendor ?? '') ? h(Chip, { children: '默认', tone: 'good' }) : null,
                       v.id === (snap.vision?.vendor ?? '') ? h(Chip, { children: '视觉', tone: 'on' }) : null,
+                      testInfo ? h(Chip, { children: testInfo.text, tone: testInfo.ok ? 'good' : 'bad' }) : null,
                     ),
-                    h('div', { className: 'bb-muted' }, `${v.baseURL} · ${v.hasKey ? v.keyMask : '无 Key'} · ${(v.models ?? []).length} 个模型`),
-                    h('div', { className: 'bb-actions' },
-                      h('button', { type: 'button', className: 'bb-btn bb-btn--tiny', onClick: () => this.loadSupplierModels('custom', v.id) }, '获取/刷新模型'),
+                    h('div', { className: 'bb-muted' }, `${v.baseURL} · ${v.hasKey ? v.keyMask : '无 Key'} · ${vModels.length} 个模型${vModels.length ? '（' + vModels.slice(0, 4).join(', ') + (vModels.length > 4 ? '…' : '') + '）' : ''}`),
+                    h('div', { className: 'bb-inline bb-inline--wrap', style: { marginBlockStart: '6px' } },
+                      vModels.length > 1
+                        ? h('select', {
+                            className: 'bb-select',
+                            value: vPick,
+                            onChange: (e) => this.setState((prev) => ({ supplierPick: { ...prev.supplierPick, [key]: e.target.value } })),
+                          }, vModels.map((id) => h('option', { key: id, value: id }, id)))
+                        : null,
+                      h('button', { type: 'button', className: 'bb-btn bb-btn--tiny', disabled: testing, onClick: () => this.testSupplier('custom', v.id) }, testing ? '测试中…' : '测试连接'),
+                      h('button', { type: 'button', className: 'bb-btn bb-btn--tiny', disabled: vLoading, onClick: () => this.loadSupplierModels('custom', v.id) }, vLoading ? '获取中…' : '获取/刷新模型'),
+                      h('button', { type: 'button', className: 'bb-btn bb-btn--tiny', disabled: Boolean(this.state.supplierBusy), onClick: () => this.assignSupplier('custom', v.id, 'default', vPick) }, '设为默认'),
+                      h('button', { type: 'button', className: 'bb-btn primary bb-btn--tiny', disabled: Boolean(this.state.supplierBusy), onClick: () => this.assignSupplier('custom', v.id, 'all', vPick) }, '全部逻辑用'),
                       h('button', { type: 'button', className: 'bb-btn bb-btn--tiny', onClick: () => this.editVendor(v) }, '编辑'),
                       h('button', { type: 'button', className: 'bb-btn bb-btn--tiny', onClick: () => this.deleteVendor(v.id) }, '删除'),
                     ),
+                  )
+                })
+              : h('div', { className: 'bb-muted' }, '还没有自定义供应商；如果 DSH 里已有登录来源，直接用上面的即可。'),
+            h('div', { className: 'bb-actions', style: { marginBlockStart: '8px' } },
+              h('button', {
+                type: 'button',
+                className: 'bb-btn bb-btn--tiny',
+                onClick: () => this.setState((prev) => ({
+                  vendorFormOpen: !prev.vendorFormOpen,
+                  vendorForm: prev.vendorFormOpen ? { id: '', name: '', baseURL: '', apiKey: '', models: '', makeDefault: false } : prev.vendorForm,
+                })),
+              }, this.state.vendorFormOpen ? '收起表单' : form.id ? `编辑：${form.name || form.id}` : '+ 添加自定义供应商'),
+            ),
+            this.state.vendorFormOpen
+              ? h('div', { className: 'bb-vendorEditor' },
+                  h('div', { className: 'bb-vendorForm' },
+                    h(Field, { label: '名称' }, h('input', { className: 'bb-input', value: form.name, placeholder: 'DeepSeek 官方 / 中转站', onChange: (e) => setVendor({ name: e.target.value }) })),
+                    h(Field, { label: 'baseURL' }, h('input', { className: 'bb-input', value: form.baseURL, placeholder: 'https://api.deepseek.com/v1', onChange: (e) => setVendor({ baseURL: e.target.value }) })),
+                    h(Field, { label: 'apiKey' }, h('input', { className: 'bb-input', type: 'password', value: form.apiKey, placeholder: form.id ? '留空 = 保持原有 Key' : 'sk-…（只存本机）', onChange: (e) => setVendor({ apiKey: e.target.value }) })),
+                    h(Field, { label: '模型列表' }, h('input', { className: 'bb-input', value: form.models, placeholder: '逗号分隔；留空保存后自动拉取 /models', onChange: (e) => setVendor({ models: e.target.value }) })),
+                  ),
+                  h('div', { className: 'bb-inline bb-inline--wrap', style: { marginBlockStart: '8px' } },
+                    h('label', { className: 'bb-check' },
+                      h('input', { type: 'checkbox', checked: form.makeDefault === true, onChange: (e) => setVendor({ makeDefault: e.target.checked }) }),
+                      '保存后设为默认供应商',
+                    ),
+                    h('button', { type: 'button', className: 'bb-btn primary bb-btn--tiny', disabled: Boolean(this.state.vendorBusy), onClick: this.saveVendor }, form.id ? '保存修改' : '保存供应商'),
+                    h('button', { type: 'button', className: 'bb-btn bb-btn--tiny', onClick: () => this.editVendor(null) }, '取消'),
                   ),
                 )
-              : h('div', { className: 'bb-muted' }, '还没有自定义供应商。'),
-            h(
-              'details',
-              { className: 'bb-supplierForm' },
-              h('summary', {}, form.id ? `编辑：${form.name || form.id}` : '添加自定义供应商'),
-              h('div', { className: 'bb-vendorForm' },
-                h(Field, { label: '名称' }, h('input', { className: 'bb-input', value: form.name, placeholder: 'DeepSeek 官方', onChange: (e) => setVendor({ name: e.target.value }) })),
-                h(Field, { label: 'baseURL' }, h('input', { className: 'bb-input', value: form.baseURL, placeholder: 'https://api.deepseek.com/v1', onChange: (e) => setVendor({ baseURL: e.target.value }) })),
-                h(Field, { label: 'apiKey' }, h('input', { className: 'bb-input', type: 'password', value: form.apiKey, placeholder: form.id ? '留空 = 保持原有 Key' : 'sk-…（只存本机）', onChange: (e) => setVendor({ apiKey: e.target.value }) })),
-              ),
-              h('div', { className: 'bb-actions' },
-                h('button', { type: 'button', className: 'bb-btn primary', disabled: Boolean(this.state.vendorBusy), onClick: this.saveVendor }, form.id ? '保存修改' : '保存供应商'),
-                form.id ? h('button', { type: 'button', className: 'bb-btn', onClick: () => this.editVendor(null) }, '取消编辑') : null,
-              ),
-            ),
+              : null,
           ),
         )
       }
@@ -3497,7 +3800,10 @@ window.__ModuleLoader__.load({
       async loadGroups() {
         try {
           const data = await request('/group/state')
-          if (this.alive) this.setState({ group: data })
+          if (!this.alive) return
+          const list = data?.group?.groups ?? []
+          const keep = list.some((row) => String(row.id) === String(this.state.groupId))
+          this.setState({ group: data, ...(keep || !list.length ? {} : { groupId: String(list[0].id) }) })
         } catch (error) {
           if (this.alive) this.setState({ error: error.message })
         }
@@ -3509,9 +3815,9 @@ window.__ModuleLoader__.load({
             method: 'POST',
             body: JSON.stringify({ groupId, layer }),
           })
-          this.setState((prev) => ({ group: { ...prev.group, group: data.group } }))
+          if (this.alive) this.setState((prev) => ({ group: { ...prev.group, group: data.group } }))
         } catch (error) {
-          this.setState({ error: error.message })
+          if (this.alive) this.setState({ error: error.message })
         }
       }
 
@@ -3528,11 +3834,13 @@ window.__ModuleLoader__.load({
               atMe: this.state.groupAtMe,
             }),
           })
+          if (!this.alive) return
           this.setState({ groupDraft: '' })
           await this.loadGroups()
-          setTimeout(() => this.alive && this.loadGroups(), 3600)
+          const timer = setTimeout(() => this.alive && this.loadGroups(), 3600)
+          this.timers.push(timer)
         } catch (error) {
-          this.setState({ error: error.message })
+          if (this.alive) this.setState({ error: error.message })
         }
       }
 
@@ -3540,11 +3848,14 @@ window.__ModuleLoader__.load({
         this.setState({ gateBusy: true })
         try {
           const data = await request('/sandbox/run', { method: 'POST', body: '{}' })
-          this.setState({ gate: data.gate })
+          if (this.alive) {
+            this.setState({ gate: data.gate })
+            void this.load()
+          }
         } catch (error) {
-          this.setState({ error: error.message })
+          if (this.alive) this.setState({ error: error.message })
         } finally {
-          this.setState({ gateBusy: false })
+          if (this.alive) this.setState({ gateBusy: false })
         }
       }
 
@@ -3553,7 +3864,7 @@ window.__ModuleLoader__.load({
           const bio = await request('/biography')
           if (this.alive) this.setState({ bio, bioDirty: false })
         } catch (error) {
-          this.setState({ error: error.message })
+          if (this.alive) this.setState({ error: error.message })
         }
       }
 
@@ -3575,9 +3886,9 @@ window.__ModuleLoader__.load({
               relations: bio.relations,
             }),
           })
-          this.setState({ snap: data.snapshot, bioDirty: false, note: '已按新的人生重建' })
+          if (this.alive) this.setState({ snap: data.snapshot, bioDirty: false, note: '已按新的人生重建' })
         } catch (error) {
-          this.setState({ note: '', error: `保存传记失败：${error.message}` })
+          if (this.alive) this.setState({ note: '', error: `保存传记失败：${error.message}` })
         }
       }
 
@@ -3589,9 +3900,9 @@ window.__ModuleLoader__.load({
             method: 'POST',
             body: JSON.stringify({ wsUrl: form.wsUrl, wsToken: form.wsToken }),
           })
-          this.setState({ note: data.ok ? `WS 通了：${data.wsUrl}` : `WS 失败：${data.error}（${data.wsUrl}）` })
+          if (this.alive) this.setState({ note: data.ok ? `WS 通了：${data.wsUrl}` : `WS 失败：${data.error}（${data.wsUrl}）` })
         } catch (error) {
-          this.setState({ note: `测试失败：${error.message}` })
+          if (this.alive) this.setState({ note: `测试失败：${error.message}` })
         }
       }
 
@@ -3600,8 +3911,13 @@ window.__ModuleLoader__.load({
         if (this.tuningTimer) clearTimeout(this.tuningTimer)
         this.tuningTimer = setTimeout(async () => {
           try {
-            await request('/tuning', { method: 'POST', body: JSON.stringify({ tuning }) })
-            if (this.alive) this.setState({ snap: this.state.snap })
+            const data = await request('/tuning', { method: 'POST', body: JSON.stringify({ tuning }) })
+            if (this.alive) {
+              this.setState((prev) => ({
+                snap: prev.snap ? { ...prev.snap, tuning: data?.tuning ?? tuning } : prev.snap,
+              }))
+              this.flash('参数已自动保存')
+            }
           } catch (error) {
             if (this.alive) this.setState({ error: error.message })
           }
@@ -3671,24 +3987,7 @@ window.__ModuleLoader__.load({
           this.tuningTimer = null
         }
         this.setState({ saving: '保存中…' })
-        // 只提交真正改过的字段：表单里是旧快照时，不能把别人（或接口）改过的值覆盖回去
-        const cfg = this.state.snap?.llmConfig ?? {}
-        const llm = { profiles: {} }
-        if (form.baseURL !== (cfg.baseURL ?? '')) llm.baseURL = form.baseURL
-        if (form.model !== (cfg.model ?? '')) llm.model = form.model
-        if (form.apiKey) llm.apiKey = form.apiKey
-        for (const meta of LOGIC_META) {
-          const row = form.profiles[meta.name] ?? {}
-          llm.profiles[meta.name] = {
-            enabled: row.enabled !== false,
-            baseURL: row.baseURL ?? '',
-            model: row.model ?? '',
-            provider: row.provider ?? '',
-            vendor: row.vendor ?? '',
-            dsh: row.dsh === true,
-          }
-          if (row.apiKey) llm.profiles[meta.name].apiKey = row.apiKey
-        }
+        // 模型与供应商已统一归「供应商」页管理，这里只保存 snowluma / tuning / outreach，绝不回传旧 llm 字段
         const snowluma = {
           sendEnabled: form.sendEnabled,
           allowPrivate: form.allowPrivate,
@@ -3705,14 +4004,14 @@ window.__ModuleLoader__.load({
         if (form.httpToken) snowluma.httpToken = form.httpToken
         if (form.wsToken) snowluma.wsToken = form.wsToken
         try {
+          const payload = {
+            snowluma,
+            tuning: form.tuning,
+            outreach: { enabled: form.outreachEnabled === true },
+          }
           const data = await request('/settings', {
             method: 'POST',
-            body: JSON.stringify({
-              llm,
-              snowluma,
-              tuning: form.tuning,
-              outreach: { enabled: form.outreachEnabled === true },
-            }),
+            body: JSON.stringify(payload),
           })
           // 滑杆单独走小接口：即使大 body 被链路吞掉，这两个值也能落库
           let tuningSnapshot = null
@@ -3725,6 +4024,7 @@ window.__ModuleLoader__.load({
           } catch {
             tuningSnapshot = null
           }
+          if (!this.alive) return
           const sent = form.tuning ?? {}
           const got = tuningSnapshot?.tuning ?? data.snapshot?.tuning ?? {}
           const mismatch =
@@ -3733,6 +4033,7 @@ window.__ModuleLoader__.load({
           this.setState({
             snap: data.snapshot,
             saving: '',
+            settingsDirty: false,
             note: mismatch ? `保存未生效：服务器仍是 记忆 ${got.memoryStrength} / 频率 ${got.talkativeness}` : '已保存',
           })
           this.syncForm(data.snapshot)
@@ -3742,7 +4043,7 @@ window.__ModuleLoader__.load({
             }))
           }
         } catch (error) {
-          this.setState({ saving: '', error: `保存失败：${error.message}` })
+          if (this.alive) this.setState({ saving: '', error: `保存失败：${error.message}` })
         }
       }
 
@@ -3928,15 +4229,19 @@ window.__ModuleLoader__.load({
                             className: 'bb-btn bb-btn--tiny',
                             disabled: busy || item.tier !== 'conscious',
                             onClick: async () => {
+                              if (this.state.busy) return
+                              this.setState({ busy: true })
                               try {
                                 const data = await request('/recall', {
                                   method: 'POST',
                                   body: JSON.stringify({ memoryId: item.id }),
                                 })
-                                this.setState({ recall: data.result, snap: data.snapshot })
-                                this.loadMemory()
+                                if (this.alive) {
+                                  this.setState({ recall: data.result, snap: data.snapshot, busy: false })
+                                  this.loadMemory()
+                                }
                               } catch (error) {
-                                this.setState({ recall: { ok: false, message: error.message } })
+                                if (this.alive) this.setState({ recall: { ok: false, message: error.message }, busy: false })
                               }
                             },
                           },
@@ -4129,6 +4434,7 @@ window.__ModuleLoader__.load({
               { key: item.id, className: `bb-gateCard${item.passed ? ' is-pass' : ' is-fail'}` },
               h('header', { className: 'bb-groupHead' }, h('span', { className: 'bb-cardTitle' }, `${item.id} · ${item.name}`), h(Chip, { children: item.passed ? t('passed') : t('failed'), tone: item.passed ? 'good' : 'bad' }), h('span', { className: 'bb-muted' }, item.law)),
               h('p', { className: 'bb-muted' }, item.hypothesis),
+              item.error ? h('div', { className: 'bb-error' }, item.error) : null,
               h('div', { className: 'bb-metrics' }, Object.entries(item.metrics ?? {}).map(([key, value]) => h('div', { key, className: 'bb-metric' }, h('span', { className: 'bb-metricKey' }, key), h('span', { className: 'bb-metricValue' }, Array.isArray(value) ? value.join(' / ') : String(value))))),
               h('details', { className: 'bb-details' }, h('summary', {}, t('steps')), h('ol', { className: 'bb-steps' }, (item.steps ?? []).map((step, index) => h('li', { key: index }, step)))),
             ),
@@ -4137,169 +4443,259 @@ window.__ModuleLoader__.load({
       }
 
       renderSettings(t, snap) {
-        const { form, bio, bioDirty, saving, note } = this.state
-        const seedForm = this.state.personaSeed ?? { name: '', ageNow: 22, brief: '' }
+        const { form, bio, bioDirty, saving, note, settingsDirty } = this.state
         if (!form) return h('div', { className: 'bb-muted' }, '正在读取设置…')
         const snow = snap.snow ?? {}
+        const vendors = snap.llmConfig?.vendors ?? []
+        const vendorName = (id) => vendors.find((row) => row.id === id)?.name ?? id
+        const dshName = (id) => (this.state.catalog?.providers ?? []).find((row) => row.provider === id)?.displayName || id
+        const defaultLabel = snap.llmConfig?.vendor
+          ? `${vendorName(snap.llmConfig.vendor)} · ${snap.llmConfig.model || vendors.find((v) => v.id === snap.llmConfig.vendor)?.models?.[0] || '默认'}`
+          : snap.llmConfig?.provider
+            ? `${dshName(snap.llmConfig.provider)} · ${snap.llmConfig.dshModel || '默认'}`
+            : '未设置'
+        const visionOk = Boolean(snap.vision?.enabled && snap.vision?.hasKey && snap.vision?.effectiveModel)
+        const visionLabel = snap.vision?.vendor
+          ? `${vendorName(snap.vision.vendor)} · ${snap.vision.effectiveModel || snap.vision.model || '默认'}`
+          : snap.vision?.provider
+            ? `${dshName(snap.vision.provider)} · ${snap.vision.effectiveModel || snap.vision.model || '默认'}`
+            : snap.vision?.effectiveModel || '未配置'
+        const wiredMeta = LOGIC_META.filter((meta) => meta.wired !== false)
+        const profiles = snap.llmConfig?.profiles ?? []
+        const wiredActive = wiredMeta.filter((meta) => profiles.find((row) => row.name === meta.name)?.active).length
+        const openSuppliers = () => {
+          this.setState({ tab: 'suppliers' })
+          this.preloadAssignedModels(snap)
+        }
+
         return h(
           'div',
           { className: 'bb-stack' },
           h(
             'div',
             { className: 'bb-saveBar' },
-            h('span', { className: 'bb-muted' }, '改动后点这里保存；滑杆也会自动存'),
             h(
-              'button',
-              { type: 'button', className: 'bb-btn primary', disabled: Boolean(saving), onClick: this.saveSettings },
-              saving || '保存全部',
+              'span',
+              { className: 'bb-muted' },
+              settingsDirty ? '有未保存的设置改动' : '改动表单后点右侧保存；滑杆会自动落盘',
             ),
-            note ? h('span', { className: 'bb-chip good' }, note) : null,
-          ),
-          h(
-            Card,
-            { title: '行为调节', hint: '两个旋钮，拉满就是现在的样子' },
+            settingsDirty ? h(Chip, { children: '未保存', tone: 'warn' }) : null,
+            note ? h(Chip, { children: note, tone: /失败|未生效|错误/.test(note) ? 'bad' : 'good' }) : null,
             h(
               'div',
-              { className: 'bb-tune' },
+              { className: 'bb-actions', style: { marginInlineStart: 'auto' } },
+              snap.console?.url
+                ? h('button', { type: 'button', className: 'bb-btn bb-btn--tiny', onClick: () => window.open(snap.console.url, '_blank', 'noopener') }, '打开独立控制台')
+                : null,
               h(
-                'div',
-                { className: 'bb-tuneHead' },
-                h('strong', {}, '记忆力'),
-                h('span', { className: 'bb-muted' }, memoryLabel(form.tuning?.memoryStrength ?? 1)),
+                'button',
+                { type: 'button', className: 'bb-btn primary', disabled: Boolean(saving), onClick: this.saveSettings },
+                saving || '保存设置',
               ),
-              h('input', {
-                type: 'range',
-                className: 'bb-slider',
-                min: '0',
-                max: '1',
-                step: '0.05',
-                value: form.tuning?.memoryStrength ?? 1,
-                onChange: (event) => {
-                  const tuning = { ...(form.tuning ?? {}), memoryStrength: Number(event.target.value) }
-                  this.setField({ tuning })
-                  this.queueTuningSave(tuning)
-                },
-              }),
-              h(
-                'div',
-                { className: 'bb-tuneHead', style: { marginBlockStart: '10px' } },
-                h('strong', {}, '说话频率'),
-                h('span', { className: 'bb-muted' }, talkLabel(form.tuning?.talkativeness ?? 1)),
-              ),
-              h('input', {
-                type: 'range',
-                className: 'bb-slider',
-                min: '0',
-                max: '1',
-                step: '0.05',
-                value: form.tuning?.talkativeness ?? 1,
-                onChange: (event) => {
-                  const tuning = { ...(form.tuning ?? {}), talkativeness: Number(event.target.value) }
-                  this.setField({ tuning })
-                  this.queueTuningSave(tuning)
-                },
-              }),
-              h('div', { className: 'bb-muted' }, '记忆拉低＝只有刚才十几分钟清晰；频率拉低＝更容易装死。都不改四定律，只改这个人的参数。'),
             ),
           ),
           h(
             Card,
-            { title: '模型与供应商', hint: '统一在「供应商」页配置：自动读取 DSH 里已登录的供应商，也可添加自建端点并自动获取模型' },
-            (() => {
-              const profiles = snap.llmConfig?.profiles ?? []
-              const wired = profiles.filter((row) => row.active)
-              const vendorName = (id) => (snap.llmConfig?.vendors ?? []).find((row) => row.id === id)?.name ?? id
-              return [
-                h(
+            { title: '模型与供应商', hint: '在「供应商」页集中管理 DSH 来源、自定义端点与视觉看图模型' },
+            h(
+              'div',
+              { className: 'bb-inline bb-inline--wrap', style: { marginBlockEnd: '10px' } },
+              h(Chip, {
+                children: `默认：${defaultLabel}`,
+                tone: snap.llmConfig?.vendor || snap.llmConfig?.provider ? 'good' : '',
+              }),
+              h(Chip, {
+                children: `视觉：${visionLabel}${snap.vision?.enabled === false ? '（已关闭）' : ''}`,
+                tone: visionOk ? 'good' : snap.vision?.enabled ? 'warn' : '',
+              }),
+              h(Chip, { children: `核心逻辑 ${wiredActive}/${wiredMeta.length}`, tone: wiredActive ? 'on' : '' }),
+            ),
+            h(
+              'div',
+              { className: 'bb-logicSummary' },
+              wiredMeta.map((meta) => {
+                const row = profiles.find((item) => item.name === meta.name) ?? {}
+                const sourceText = row.dsh && row.provider
+                  ? dshName(row.provider)
+                  : row.vendor
+                    ? vendorName(row.vendor)
+                    : row.source === 'local'
+                      ? '本地布洛卡'
+                      : '继承默认'
+                return h(
                   'div',
-                  { className: 'bb-inline bb-inline--wrap' },
-                  h(Chip, {
-                    children: `默认：${snap.llmConfig?.vendor ? vendorName(snap.llmConfig.vendor) : snap.llmConfig?.provider || '未设置'}`,
-                    tone: snap.llmConfig?.vendor || snap.llmConfig?.provider ? 'good' : '',
-                  }),
-                  h(Chip, {
-                    children: `视觉：${snap.vision?.vendor ? vendorName(snap.vision.vendor) : snap.vision?.effectiveModel || '未设置'}`,
-                    tone: snap.vision?.vendor ? 'good' : '',
-                  }),
-                  h(Chip, { children: `已接入逻辑 ${wired.length}/${profiles.length}` }),
-                ),
-                h(
-                  'div',
-                  { className: 'bb-muted' },
-                  wired.length ? wired.map((row) => `${row.name} → ${row.source}`).join(' · ') : '还没有任何逻辑接入模型，全部走本地布洛卡。',
-                ),
-                h(
-                  'div',
-                  { className: 'bb-actions', style: { marginBlockStart: '10px' } },
-                  h('button', { type: 'button', className: 'bb-btn primary', onClick: () => this.setState({ tab: 'suppliers' }) }, '去供应商页配置'),
-                ),
-              ]
-            })(),
+                  { key: meta.name, className: 'bb-logicPill' },
+                  h('strong', {}, meta.label),
+                  h('span', { className: 'bb-muted' }, `${sourceText}${row.resolvedModel ? ' · ' + row.resolvedModel : ''}`),
+                )
+              }),
+            ),
+            h(
+              'div',
+              { className: 'bb-actions', style: { marginBlockStart: '10px' } },
+              h('button', { type: 'button', className: 'bb-btn primary', onClick: openSuppliers }, '去供应商页配置'),
+              h(
+                'button',
+                { type: 'button', className: 'bb-btn', disabled: this.state.busy, onClick: () => this.act('/settings', { useLlm: !snap.llm?.enabled }) },
+                snap.llm?.enabled ? '切回本地布洛卡' : '启用真实 LLM',
+              ),
+            ),
           ),
           h(
             Card,
-            { title: 'snowluma', hint: 'OneBot HTTP 发送 + WS 收事件' },
-            h(Field, { label: 'snowluma 目录' }, h('input', { className: 'bb-input', value: form.configDir, placeholder: '留空 = 自动探测；也可填安装根目录/config', onChange: (e) => this.setField({ configDir: e.target.value }) })),
-            h(Field, { label: 'HTTP' }, h('input', { className: 'bb-input', value: form.httpBase, placeholder: 'http://127.0.0.1:3000', onChange: (e) => this.setField({ httpBase: e.target.value }) })),
-            h(Field, { label: 'HTTP token' }, h('input', { className: 'bb-input', type: 'password', value: form.httpToken, placeholder: '留空 = 沿用已保存的', onChange: (e) => this.setField({ httpToken: e.target.value }) })),
-            h(Field, { label: 'WS' }, h('input', { className: 'bb-input', value: form.wsUrl, placeholder: 'ws://127.0.0.1:3001/', onChange: (e) => this.setField({ wsUrl: e.target.value }) })),
-            h(Field, { label: 'WS token' }, h('input', { className: 'bb-input', type: 'password', value: form.wsToken, placeholder: '留空 = 沿用已保存的', onChange: (e) => this.setField({ wsToken: e.target.value }) })),
-            h(Field, { label: '固定白名单群' }, h('input', { className: 'bb-input', value: form.allowGroups, placeholder: '123456789,987654321', onChange: (e) => this.setField({ allowGroups: e.target.value }) })),
-            h('div', { className: 'bb-inline bb-inline--wrap' },
+            { title: 'snowluma（QQ 感官与嘴）', hint: snow.mode === 'reverse' ? '反向 WS 监听模式 · 仅 snowluma' : 'OneBot HTTP + WS · 仅 snowluma' },
+            h(
+              'div',
+              { className: 'bb-inline bb-inline--wrap', style: { marginBlockEnd: '10px' } },
+              snow.connected
+                ? h(Chip, { children: `已连接 · ${snow.selfName || snow.selfId || 'QQ'}`, tone: 'good' })
+                : h(Chip, { children: '未连接', tone: 'bad' }),
+              h(Chip, { children: snow.mode === 'reverse' ? '反向 WS（wsClient 直连）' : '正向 WS', tone: 'on' }),
+              h(Chip, { children: form.sendEnabled ? '允许发言' : '只读观察', tone: form.sendEnabled ? 'warn' : '' }),
+              h('button', { type: 'button', className: 'bb-btn bb-btn--tiny', style: { marginInlineStart: 'auto' }, onClick: () => this.testWs() }, '测试 WS 连接'),
+            ),
+            h(
+              'div',
+              { className: 'bb-formGrid' },
+              h(
+                'label',
+                { className: 'bb-personaField' },
+                h('span', { className: 'bb-muted' }, '固定白名单群（逗号分隔，不会自动退出焦点）'),
+                h('input', { className: 'bb-input', value: form.allowGroups, placeholder: '123456789,987654321', onChange: (e) => this.setField({ allowGroups: e.target.value }) }),
+              ),
+              h(
+                'label',
+                { className: 'bb-personaField' },
+                h('span', { className: 'bb-muted' }, 'snowluma 目录（留空 = 自动探测）'),
+                h('input', { className: 'bb-input', value: form.configDir, placeholder: '留空自动找；也可填安装根目录/config', onChange: (e) => this.setField({ configDir: e.target.value }) }),
+              ),
+            ),
+            h(
+              'div',
+              { className: 'bb-switchGrid' },
               h('label', { className: 'bb-check' }, h('input', { type: 'checkbox', checked: form.sendEnabled, onChange: (e) => this.setField({ sendEnabled: e.target.checked }) }), '允许真的发到 QQ'),
               h('label', { className: 'bb-check' }, h('input', { type: 'checkbox', checked: form.allowPrivate, onChange: (e) => this.setField({ allowPrivate: e.target.checked }) }), '允许私聊'),
-              h('label', { className: 'bb-check' }, h('input', { type: 'checkbox', checked: form.stickers, onChange: (event) => this.setField({ stickers: event.target.checked }) }), '自动收藏和使用表情包'),
-              snow.connected ? h(Chip, { children: `已连接 · ${snow.selfName || snow.selfId}`, tone: 'good' }) : h(Chip, { children: '未连接', tone: 'bad' }),
-              h('button', { type: 'button', className: 'bb-btn bb-btn--tiny', onClick: () => this.testWs() }, '测试 WS'),
+              h('label', { className: 'bb-check' }, h('input', { type: 'checkbox', checked: form.stickers, onChange: (e) => this.setField({ stickers: e.target.checked }) }), '自动收藏和使用表情包'),
+              h('label', { className: 'bb-check' }, h('input', { type: 'checkbox', checked: form.pokeReact, onChange: (e) => this.setField({ pokeReact: e.target.checked }) }), '感知戳一戳'),
+              h('label', { className: 'bb-check' }, h('input', { type: 'checkbox', checked: form.pokeBack, onChange: (e) => this.setField({ pokeBack: e.target.checked }) }), '被戳回戳一下'),
+              h('label', { className: 'bb-check' }, h('input', { type: 'checkbox', checked: form.pokeReply, onChange: (e) => this.setField({ pokeReply: e.target.checked }) }), '被戳可回表情包'),
+              h('label', { className: 'bb-check' }, h('input', { type: 'checkbox', checked: form.recallEnabled, onChange: (e) => this.setField({ recallEnabled: e.target.checked }) }), '允许冲动撤回'),
+              h('label', { className: 'bb-check' }, h('input', { type: 'checkbox', checked: form.outreachEnabled === true, onChange: (e) => this.setField({ outreachEnabled: e.target.checked }) }), '允许主动私聊分享（默认关）'),
             ),
-            h('div', { className: 'bb-muted' }, snow.reason || '白名单为空 = 谁都不理'),
+            h('div', { className: 'bb-muted', style: { marginBlockStart: '6px' } }, snow.reason || '白名单为空 = 谁都不理；关闭「允许发到 QQ」时仅观察不发言'),
+            h(
+              'details',
+              { className: 'bb-advanced' },
+              h('summary', {}, '高级连接设置（正向 HTTP / WS 地址与 Token，反向 WS 通常无需填写）'),
+              h(
+                'div',
+                { className: 'bb-formGrid', style: { marginBlockStart: '8px' } },
+                h('label', { className: 'bb-personaField' }, h('span', { className: 'bb-muted' }, 'HTTP 地址'), h('input', { className: 'bb-input', value: form.httpBase ?? '', placeholder: snow.httpBase || 'http://127.0.0.1:3000（留空自动探测）', onChange: (e) => this.setField({ httpBase: e.target.value }) })),
+                h('label', { className: 'bb-personaField' }, h('span', { className: 'bb-muted' }, 'HTTP token'), h('input', { className: 'bb-input', type: 'password', value: form.httpToken ?? '', placeholder: '留空 = 沿用已保存的', onChange: (e) => this.setField({ httpToken: e.target.value }) })),
+                h('label', { className: 'bb-personaField' }, h('span', { className: 'bb-muted' }, 'WS 地址'), h('input', { className: 'bb-input', value: form.wsUrl ?? '', placeholder: snow.wsUrl || 'ws://127.0.0.1:3001/（留空自动探测）', onChange: (e) => this.setField({ wsUrl: e.target.value }) })),
+                h('label', { className: 'bb-personaField' }, h('span', { className: 'bb-muted' }, 'WS token'), h('input', { className: 'bb-input', type: 'password', value: form.wsToken ?? '', placeholder: '留空 = 沿用已保存的', onChange: (e) => this.setField({ wsToken: e.target.value }) })),
+              ),
+            ),
           ),
           h(
             Card,
-            { title: '过去的经历', hint: '改完按新人生重建' },
-            !bio
-              ? h('button', { type: 'button', className: 'bb-btn', onClick: this.loadBio }, '载入传记')
-              : h(
+            { title: '行为调节', hint: '两个旋钮，拉满就是现在的样子；拖动后自动保存' },
+            h(
+              'div',
+              { className: 'bb-tuneGrid' },
+              h(
+                'div',
+                { className: 'bb-tune' },
+                h(
                   'div',
-                  { className: 'bb-bio' },
-                  h(Field, { label: '名字' }, h('input', { className: 'bb-input', value: bio.name ?? '', onChange: (e) => this.setState({ bio: { ...bio, name: e.target.value }, bioDirty: true }) })),
-                  h(Field, { label: '一句话' }, h('input', { className: 'bb-input', value: bio.oneLine ?? '', onChange: (e) => this.setState({ bio: { ...bio, oneLine: e.target.value }, bioDirty: true }) })),
-                  h(Field, { label: '核心创伤' }, h('input', { className: 'bb-input', value: bio.coreWound ?? '', onChange: (e) => this.setState({ bio: { ...bio, coreWound: e.target.value }, bioDirty: true }) })),
-                  (bio.events ?? []).map((event, index) =>
-                    h(
-                      'div',
-                      { key: index, className: 'bb-bioRow' },
-                      h('div', { className: 'bb-inline' },
-                        h('input', { className: 'bb-input bb-bioAge', type: 'number', step: '0.1', value: event.age, onChange: (e) => this.updateEvent(index, { age: Number(e.target.value) }) }),
-                        h('input', { className: 'bb-input', value: event.title ?? '', placeholder: '标题', onChange: (e) => this.updateEvent(index, { title: e.target.value }) }),
-                        h('button', { type: 'button', className: 'bb-btn bb-btn--tiny', onClick: () => this.setState({ bio: { ...bio, events: bio.events.filter((_, i) => i !== index) }, bioDirty: true }) }, '删'),
-                      ),
-                      h('textarea', { className: 'bb-textarea', rows: 2, value: event.narrative ?? '', onChange: (e) => this.updateEvent(index, { narrative: e.target.value }) }),
-                      h('div', { className: 'bb-inline bb-inline--wrap' },
-                        h('span', { className: 'bb-muted' }, '效价'),
-                        h('input', { className: 'bb-input bb-bioNum', type: 'number', step: '0.1', min: '-1', max: '1', value: event.valence, onChange: (e) => this.updateEvent(index, { valence: Number(e.target.value) }) }),
-                        h('span', { className: 'bb-muted' }, '唤醒'),
-                        h('input', { className: 'bb-input bb-bioNum', type: 'number', step: '0.1', min: '0', max: '1', value: event.arousal, onChange: (e) => this.updateEvent(index, { arousal: Number(e.target.value) }) }),
-                        h('span', { className: 'bb-muted' }, '影响'),
-                        BIO_IMPACT_KEYS.map((key) => h('input', { key, className: 'bb-input bb-bioNum', type: 'number', step: '0.01', title: key, value: event.impact?.[key] ?? 0, onChange: (e) => this.updateEvent(index, { impact: { ...(event.impact ?? {}), [key]: Number(e.target.value) } }) })),
-                      ),
-                    ),
-                  ),
-                  h('div', { className: 'bb-actions' },
-                    h('button', { type: 'button', className: 'bb-btn', onClick: () => this.setState({ bio: { ...bio, events: [...(bio.events ?? []), { age: (bio.events?.at(-1)?.age ?? 0) + 1, title: '新的事件', narrative: '', valence: 0, arousal: 0.4, impact: {}, tags: [] }] }, bioDirty: true }) }, '加一个事件'),
-                    h('button', { type: 'button', className: 'bb-btn primary', disabled: !bioDirty, onClick: this.saveBio }, '保存并重建'),
-                  ),
+                  { className: 'bb-tuneHead' },
+                  h('strong', {}, '记忆力'),
+                  h('span', { className: 'bb-muted' }, memoryLabel(form.tuning?.memoryStrength ?? 1)),
                 ),
+                h('input', {
+                  type: 'range',
+                  className: 'bb-slider',
+                  min: '0',
+                  max: '1',
+                  step: '0.05',
+                  value: form.tuning?.memoryStrength ?? 1,
+                  onChange: (event) => {
+                    const tuning = { ...(form.tuning ?? {}), memoryStrength: Number(event.target.value) }
+                    this.setField({ tuning }, false)
+                    this.queueTuningSave(tuning)
+                  },
+                }),
+              ),
+              h(
+                'div',
+                { className: 'bb-tune' },
+                h(
+                  'div',
+                  { className: 'bb-tuneHead' },
+                  h('strong', {}, '说话频率'),
+                  h('span', { className: 'bb-muted' }, talkLabel(form.tuning?.talkativeness ?? 1)),
+                ),
+                h('input', {
+                  type: 'range',
+                  className: 'bb-slider',
+                  min: '0',
+                  max: '1',
+                  step: '0.05',
+                  value: form.tuning?.talkativeness ?? 1,
+                  onChange: (event) => {
+                    const tuning = { ...(form.tuning ?? {}), talkativeness: Number(event.target.value) }
+                    this.setField({ tuning }, false)
+                    this.queueTuningSave(tuning)
+                  },
+                }),
+              ),
+            ),
+            h('div', { className: 'bb-muted', style: { marginBlockStart: '8px' } }, '记忆拉低＝只有刚才十几分钟清晰；频率拉低＝更容易装死。都不改四定律，只改这个人的参数。'),
           ),
           h(
-            'div',
-            { className: 'bb-actions' },
-            h('button', { type: 'button', className: 'bb-btn primary', disabled: Boolean(saving), onClick: this.saveSettings }, '保存模型与连接'),
-            saving ? h('span', { className: 'bb-chip' }, saving) : null,
-            note ? h('span', { className: 'bb-chip good' }, note) : null,
-            snap.console?.url
-              ? h('button', { type: 'button', className: 'bb-btn', onClick: () => window.open(snap.console.url, '_blank', 'noopener') }, '打开独立控制台')
-              : null,
+            Card,
+            { title: '过去的经历（传记）', hint: '需要彻底重建她的人生时再展开编辑' },
+            h(
+              'details',
+              {
+                className: 'bb-advanced',
+                onToggle: (e) => { if (e.currentTarget?.open && !this.state.bio) this.loadBio() },
+              },
+              h('summary', {}, bio ? `展开编辑传记（${(bio.events ?? []).length} 个事件${bioDirty ? ' · 未保存' : ''}）` : '展开并载入传记编辑器'),
+              !bio
+                ? h('div', { style: { marginBlockStart: '8px' } }, h('button', { type: 'button', className: 'bb-btn bb-btn--tiny', onClick: this.loadBio }, '载入传记'))
+                : h(
+                    'div',
+                    { className: 'bb-bio' },
+                    h(Field, { label: '名字' }, h('input', { className: 'bb-input', value: bio.name ?? '', onChange: (e) => this.setState({ bio: { ...bio, name: e.target.value }, bioDirty: true }) })),
+                    h(Field, { label: '一句话' }, h('input', { className: 'bb-input', value: bio.oneLine ?? '', onChange: (e) => this.setState({ bio: { ...bio, oneLine: e.target.value }, bioDirty: true }) })),
+                    h(Field, { label: '核心创伤' }, h('input', { className: 'bb-input', value: bio.coreWound ?? '', onChange: (e) => this.setState({ bio: { ...bio, coreWound: e.target.value }, bioDirty: true }) })),
+                    (bio.events ?? []).map((event, index) =>
+                      h(
+                        'div',
+                        { key: index, className: 'bb-bioRow' },
+                        h('div', { className: 'bb-inline' },
+                          h('input', { className: 'bb-input bb-bioAge', type: 'number', step: '0.1', value: event.age ?? 0, onChange: (e) => this.updateEvent(index, { age: Number(e.target.value) }) }),
+                          h('input', { className: 'bb-input', value: event.title ?? '', placeholder: '标题', onChange: (e) => this.updateEvent(index, { title: e.target.value }) }),
+                          h('button', { type: 'button', className: 'bb-btn bb-btn--tiny', onClick: () => this.setState({ bio: { ...bio, events: bio.events.filter((_, i) => i !== index) }, bioDirty: true }) }, '删'),
+                        ),
+                        h('textarea', { className: 'bb-textarea', rows: 2, value: event.narrative ?? '', onChange: (e) => this.updateEvent(index, { narrative: e.target.value }) }),
+                        h('div', { className: 'bb-inline bb-inline--wrap' },
+                          h('span', { className: 'bb-muted' }, '效价'),
+                          h('input', { className: 'bb-input bb-bioNum', type: 'number', step: '0.1', min: '-1', max: '1', value: event.valence ?? 0, onChange: (e) => this.updateEvent(index, { valence: Number(e.target.value) }) }),
+                          h('span', { className: 'bb-muted' }, '唤醒'),
+                          h('input', { className: 'bb-input bb-bioNum', type: 'number', step: '0.1', min: '0', max: '1', value: event.arousal ?? 0, onChange: (e) => this.updateEvent(index, { arousal: Number(e.target.value) }) }),
+                          h('span', { className: 'bb-muted' }, '影响'),
+                          BIO_IMPACT_KEYS.map((key) => h('input', { key, className: 'bb-input bb-bioNum', type: 'number', step: '0.01', title: key, value: event.impact?.[key] ?? 0, onChange: (e) => this.updateEvent(index, { impact: { ...(event.impact ?? {}), [key]: Number(e.target.value) } }) })),
+                        ),
+                      ),
+                    ),
+                    h('div', { className: 'bb-actions' },
+                      h('button', { type: 'button', className: 'bb-btn', onClick: () => this.setState({ bio: { ...bio, events: [...(bio.events ?? []), { age: (bio.events?.at(-1)?.age ?? 0) + 1, title: '新的事件', narrative: '', valence: 0, arousal: 0.4, impact: {}, tags: [] }] }, bioDirty: true }) }, '加一个事件'),
+                      h('button', { type: 'button', className: 'bb-btn primary', disabled: !bioDirty, onClick: this.saveBio }, '保存并重建'),
+                    ),
+                  ),
+            ),
           ),
         )
       }
@@ -4328,20 +4724,27 @@ window.__ModuleLoader__.load({
             ),
           )
         }
-        const tabs = [
-          ['brain', t('tabBrain')],
-          ['talk', t('tabTalk')],
-          ['memory', t('tabMemory')],
-          ['groups', t('tabGroups')],
-          ['gate', t('tabGate')],
-          ['persona', '人物'],
-          ['senses', '感官'],
-          ['suppliers', '供应商'],
-          ['friends', '好友'],
-          ['settings', t('tabSettings')],
-          ['owner', '主人'],
-          ['usage', '用量'],
+        const tabGroups = [
+          [
+            ['brain', t('tabBrain')],
+            ['talk', t('tabTalk')],
+            ['memory', t('tabMemory')],
+            ['groups', t('tabGroups')],
+            ['gate', t('tabGate')],
+          ],
+          [
+            ['persona', '人物'],
+            ['friends', '好友'],
+            ['owner', '主人'],
+          ],
+          [
+            ['senses', '感官'],
+            ['suppliers', '供应商'],
+            ['settings', t('tabSettings')],
+            ['usage', '用量'],
+          ],
         ]
+        const snow = snap.snow ?? {}
         return h(
           'div',
           { className: 'bb-panel bb-mind' },
@@ -4352,13 +4755,15 @@ window.__ModuleLoader__.load({
             h(
               'div',
               { className: 'bb-heroText' },
-              h('h1', { className: 'bb-title' }, snap.identity.name),
+              h('div', { className: 'bb-inline' }, h('h1', { className: 'bb-title' }, snap.identity.name), h(Chip, { children: 'v1.0.0', tone: 'on' })),
               h('p', { className: 'bb-sub' }, snap.identity.oneLine || t('subtitle')),
             ),
             h(
               'div',
               { className: 'bb-chips' },
-              h(Chip, { children: t('phase1'), tone: 'on' }),
+              snow.connected
+                ? h(Chip, { children: `QQ 在线 · ${snow.mode === 'reverse' ? '反向 WS' : '正向 WS'}`, tone: 'good' })
+                : h(Chip, { children: snap.gate?.allPassed ? 'Phase 2 就绪' : t('phase1'), tone: 'on' }),
               h(Chip, { children: `${t('clock')} ${snap.clock.label}` }),
               h(Chip, {
                 children: `${snap.neuro.moodLabel} · 皮质醇 ${pct(snap.neuro.hormones.find((item) => item.key === 'cortisol')?.value ?? 0)}`,
@@ -4366,7 +4771,19 @@ window.__ModuleLoader__.load({
               }),
               h(Chip, { children: snap.llm?.enabled ? t('llmOn') : t('llmOff'), tone: snap.llm?.enabled ? 'good' : '' }),
               snap.llm?.lastError
-                ? h(Chip, { children: '语言区降级：' + snap.llm.lastError.slice(0, 28), tone: 'bad' })
+                ? h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'bb-chip bad bb-chipBtn',
+                      title: snap.llm.lastError,
+                      onClick: () => {
+                        this.setState({ tab: 'suppliers' })
+                        this.preloadAssignedModels(snap)
+                      },
+                    },
+                    '语言区降级：' + snap.llm.lastError.slice(0, 24) + '（点此排查）',
+                  )
                 : null,
             ),
           ),
@@ -4375,38 +4792,45 @@ window.__ModuleLoader__.load({
           h(
             'nav',
             { className: 'bb-tabs', role: 'tablist' },
-            tabs.map(([key, label]) =>
-              h(
-                'button',
-                {
-                  key,
-                  type: 'button',
-                  role: 'tab',
-                  'aria-selected': tab === key,
-                  className: `bb-tab${tab === key ? ' is-active' : ''}`,
-                  onClick: () => {
-                    this.setState({ tab: key })
-                    if (key === 'memory' && !this.state.memData && !this.state.memLoading) this.loadMemory()
-                    if (key === 'groups') this.loadGroups()
-                    if (key === 'settings' && !this.state.bio) this.loadBio()
+            tabGroups.flatMap((group, gi) => [
+              ...(gi > 0 ? [h('span', { key: `sep-${gi}`, className: 'bb-tabSep', 'aria-hidden': 'true' })] : []),
+              ...group.map(([key, label]) =>
+                h(
+                  'button',
+                  {
+                    key,
+                    type: 'button',
+                    role: 'tab',
+                    'aria-selected': tab === key,
+                    className: `bb-tab${tab === key ? ' is-active' : ''}`,
+                    onClick: () => {
+                      this.setState({ tab: key })
+                      if (key === 'memory' && !this.state.memData && !this.state.memLoading) this.loadMemory()
+                      if (key === 'groups') this.loadGroups()
+                      if (key === 'suppliers') this.preloadAssignedModels(snap)
+                    },
                   },
-                },
-                label,
+                  label,
+                ),
               ),
-            ),
+            ]),
           ),
-          tab === 'brain' ? this.renderBrain(t, snap) : null,
-          tab === 'talk' ? this.renderTalk(t, snap) : null,
-          tab === 'memory' ? this.renderMemory(t) : null,
-          tab === 'groups' ? this.renderGroups(t, snap) : null,
-          tab === 'gate' ? this.renderGate(t, snap) : null,
-          tab === 'settings' ? this.renderSettings(t, snap) : null,
-          tab === 'owner' ? h(OwnerPanel, { snap }) : null,
-          tab === 'usage' ? h(UsagePanel, { t }) : null,
-          tab === 'senses' ? h(SensesPanel, { t, snap, onGoSuppliers: () => this.setState({ tab: 'suppliers' }) }) : null,
-          tab === 'suppliers' ? this.renderSuppliers(t, snap) : null,
-          tab === 'persona' ? h(PersonaPanel, { t, snap }) : null,
-          tab === 'friends' ? h(FriendsPanel, { t, snap }) : null,
+          h(
+            Boundary,
+            { key: `b-${tab}`, label: tab },
+            tab === 'brain' ? this.renderBrain(t, snap) : null,
+            tab === 'talk' ? this.renderTalk(t, snap) : null,
+            tab === 'memory' ? this.renderMemory(t) : null,
+            tab === 'groups' ? this.renderGroups(t, snap) : null,
+            tab === 'gate' ? this.renderGate(t, snap) : null,
+            tab === 'settings' ? this.renderSettings(t, snap) : null,
+            tab === 'owner' ? h(OwnerPanel, { snap }) : null,
+            tab === 'usage' ? h(UsagePanel, { t }) : null,
+            tab === 'senses' ? h(SensesPanel, { t, snap, onGoSuppliers: () => { this.setState({ tab: 'suppliers' }); this.preloadAssignedModels(snap) } }) : null,
+            tab === 'suppliers' ? this.renderSuppliers(t, snap) : null,
+            tab === 'persona' ? h(PersonaPanel, { t, snap, onApplied: (nextSnap) => this.setState({ bio: null, bioDirty: false, ...(nextSnap ? { snap: nextSnap } : {}) }) }) : null,
+            tab === 'friends' ? h(FriendsPanel, { t, snap }) : null,
+          ),
           toast ? h('div', { className: 'bb-toast', role: 'status' }, toast) : null,
         )
       }
@@ -4451,10 +4875,11 @@ window.__ModuleLoader__.load({
             method: 'POST',
             body: JSON.stringify({ update: { id: item.id, gist: this.state.draftGist, mood: this.state.draftMood } }),
           })
+          if (!this.alive) return
           this.setState({ busy: false, editingId: '', note: '描述已更新' })
           await this.load()
         } catch (error) {
-          this.setState({ busy: false, note: '更新失败：' + error.message })
+          if (this.alive) this.setState({ busy: false, note: '更新失败：' + error.message })
         }
       }
 
@@ -4491,10 +4916,11 @@ window.__ModuleLoader__.load({
             method: 'POST',
             body: JSON.stringify({ update: { id: item.id, category } }),
           })
+          if (!this.alive) return
           this.setState({ busy: false, note: `已移到「${STICKER_CATEGORY_LABELS[category]}」` })
           await this.load()
         } catch (error) {
-          this.setState({ busy: false, note: '分类失败：' + error.message })
+          if (this.alive) this.setState({ busy: false, note: '分类失败：' + error.message })
         }
       }
 
@@ -4502,10 +4928,11 @@ window.__ModuleLoader__.load({
         this.setState({ busy: true })
         try {
           await request('/stickers', { method: 'POST', body: JSON.stringify({ remove: item.id }) })
+          if (!this.alive) return
           this.setState({ busy: false, note: '删掉了一张' })
           await this.load()
         } catch (error) {
-          this.setState({ busy: false, note: '删除失败：' + error.message })
+          if (this.alive) this.setState({ busy: false, note: '删除失败：' + error.message })
         }
       }
 
@@ -4513,10 +4940,11 @@ window.__ModuleLoader__.load({
         this.setState({ busy: true })
         try {
           await request('/stickers', { method: 'POST', body: JSON.stringify({ send: item.id }) })
+          if (!this.alive) return
           this.setState({ busy: false, note: '发出去了' })
           await this.load()
         } catch (error) {
-          this.setState({ busy: false, note: '发送失败：' + error.message })
+          if (this.alive) this.setState({ busy: false, note: '发送失败：' + error.message })
         }
       }
 
@@ -4541,8 +4969,9 @@ window.__ModuleLoader__.load({
             failed += 1
             lastError = error?.message ?? String(error)
           }
-          this.setState({ note: `导入 ${done + failed}/${files.length}…` })
+          if (this.alive) this.setState({ note: `导入 ${done + failed}/${files.length}…` })
         }
+        if (!this.alive) return
         this.setState({
           busy: false,
           note: `导入完成：成功 ${done} 张${failed ? `，失败 ${failed} 张${lastError ? `（${lastError}）` : ''}` : ''}`,
@@ -4702,6 +5131,14 @@ window.__ModuleLoader__.load({
         this.apply = this.apply.bind(this)
       }
 
+      componentDidMount() {
+        this.alive = true
+      }
+
+      componentWillUnmount() {
+        this.alive = false
+      }
+
       edit(field, value) {
         this.setState((prev) => ({ seed: { ...prev.seed, [field]: value } }))
       }
@@ -4725,6 +5162,7 @@ window.__ModuleLoader__.load({
         this.setState({ busy: true, note: '生成中…（十几秒）' })
         try {
           const data = await request('/biography/generate', { method: 'POST', body: JSON.stringify({ seed: payload }) })
+          if (!this.alive) return
           const warn = data.warnings && data.warnings.length ? ' · ' + data.warnings[0] : ''
           this.setState({
             draft: data.persona,
@@ -4733,7 +5171,7 @@ window.__ModuleLoader__.load({
             note: (data.source === 'ai' ? 'AI 生成' : '模板生成') + warn,
           })
         } catch (error) {
-          this.setState({ busy: false, note: '失败：' + error.message })
+          if (this.alive) this.setState({ busy: false, note: '失败：' + error.message })
         }
       }
 
@@ -4745,14 +5183,16 @@ window.__ModuleLoader__.load({
             method: 'POST',
             body: JSON.stringify({ draftId: this.state.draftId, mode: mode }),
           })
+          if (!this.alive) return
           const added = data.result ? data.result.added || 0 : 0
           this.setState({
             busy: false,
             draft: null,
             note: data.result && data.result.mode === 'rebuild' ? '已按新人生重建' : '已补进 ' + added + ' 条经历',
           })
+          this.props.onApplied?.(data.snapshot ?? null)
         } catch (error) {
-          this.setState({ busy: false, note: '应用失败：' + error.message })
+          if (this.alive) this.setState({ busy: false, note: '应用失败：' + error.message })
         }
       }
 
@@ -4813,7 +5253,7 @@ window.__ModuleLoader__.load({
               h('button', { type: 'button', className: 'bb-btn primary', disabled: busy, onClick: this.generate }, busy ? '处理中…' : '生成一版'),
               draft ? h('button', { type: 'button', className: 'bb-btn', disabled: busy, onClick: () => this.apply('merge') }, '应用（只补新经历）') : null,
               draft ? h('button', { type: 'button', className: 'bb-btn', disabled: busy, onClick: () => this.apply('rebuild') }, '应用并重建') : null,
-              note ? h('span', { className: 'bb-chip good' }, note) : null,
+              note ? h('span', { className: `bb-chip ${/失败|错误/.test(note) ? 'bad' : 'good'}` }, note) : null,
             ),
           ),
           draft
@@ -4950,7 +5390,7 @@ window.__ModuleLoader__.load({
               h('button', { type: 'button', className: 'bb-btn', disabled: busy, onClick: this.shopNow }, '看一眼商店'),
               h('button', { type: 'button', className: 'bb-btn', disabled: busy, onClick: this.park }, '校准：停到第一张卡'),
             ),
-            note ? h('div', { className: 'bb-chip good' }, note) : null,
+            note ? h('div', { className: `bb-chip ${/失败|错误/.test(note) ? 'bad' : 'good'}` }, note) : null,
             auto?.lastError ? h('div', { className: 'bb-error' }, auto.lastError) : null,
           ),
           shop
@@ -5000,6 +5440,7 @@ class FriendsPanel extends React.Component {
       constructor(props) {
         super(props)
         this.state = { friends: [], draft: {}, note: '', busy: false, error: '' }
+        this.dirtyIds = new Set()
         this.load = this.load.bind(this)
         this.edit = this.edit.bind(this)
         this.save = this.save.bind(this)
@@ -5017,52 +5458,61 @@ class FriendsPanel extends React.Component {
       }
 
       async load(force = false) {
-        // 手动编辑/保存期间不要被 5 秒轮询覆盖
-        if (!force && (this.dirty || this.state.busy)) return
+        // 手动编辑/保存期间不要覆盖正在编辑的好友
+        if (!force && (this.dirtyIds.size > 0 || this.state.busy)) return
         try {
           const data = await request('/friends')
           if (!this.alive) return
           const friends = data.friends ?? []
-          const draft = {}
-          for (const row of friends) {
-            draft[row.id] = {
-              intimacy: row.intimacy,
-              trust: row.trust,
-              powerFear: row.powerFear,
-              impression: row.impression,
+          this.setState((prev) => {
+            const draft = {}
+            for (const row of friends) {
+              if (this.dirtyIds.has(row.id) && prev.draft[row.id]) {
+                draft[row.id] = prev.draft[row.id]
+              } else {
+                const rawPf = Number(row.powerFear ?? 0)
+                draft[row.id] = {
+                  intimacy: row.intimacy,
+                  trust: row.trust,
+                  powerFear: rawPf <= 1 ? Math.round(rawPf * 100) : Math.round(rawPf),
+                  impression: row.impression,
+                }
+              }
             }
-          }
-          this.setState({ friends, draft, error: '' })
+            return { friends, draft, error: '' }
+          })
         } catch (error) {
           if (this.alive) this.setState({ error: error.message })
         }
       }
 
       edit(id, patch) {
-        this.dirty = true
+        this.dirtyIds.add(id)
         this.setState((prev) => ({ draft: { ...prev.draft, [id]: { ...(prev.draft[id] ?? {}), ...patch } } }))
       }
 
       async save(row) {
         const draft = this.state.draft[row.id] ?? {}
-        this.dirty = false
-        this.setState({ busy: true, note: '' })
+        this.setState({ busy: true, note: '', error: '' })
         try {
+          const pfPct = Number(draft.powerFear ?? 0)
           await request('/friends', {
             method: 'POST',
             body: JSON.stringify({
               id: row.id,
               intimacy: Number(draft.intimacy),
               trust: Number(draft.trust),
-              powerFear: Number(draft.powerFear),
+              // 认知引擎使用 [0, 1] 量纲，滑杆用 0–100 百分比
+              powerFear: Math.max(0, Math.min(1, pfPct / 100)),
               impression: String(draft.impression ?? ''),
             }),
           })
+          if (!this.alive) return
+          this.dirtyIds.delete(row.id)
           this.setState({ busy: false, note: `已更新 ${row.name}` })
           await this.load(true)
         } catch (error) {
-          this.dirty = true
-          this.setState({ busy: false, error: error.message })
+          if (this.alive) this.setState({ busy: false, error: error.message })
         }
       }
 
@@ -5074,7 +5524,7 @@ class FriendsPanel extends React.Component {
           h(
             Card,
             { title: '好友管理', hint: `共 ${friends.length} 人 · 聊过 10 条以上自动进入；数值平时由她自己长，这里只做校准` },
-            note ? h('div', { className: 'bb-chip good' }, note) : null,
+            note ? h('div', { className: `bb-chip ${/失败|错误/.test(note) ? 'bad' : 'good'}` }, note) : null,
             error ? h('div', { className: 'bb-error' }, error) : null,
             friends.length
               ? friends.map((row) => {
@@ -5169,11 +5619,16 @@ class FriendsPanel extends React.Component {
       }
 
       componentDidMount() {
+        this.alive = true
         this.sync(this.props.snap)
       }
 
+      componentWillUnmount() {
+        this.alive = false
+      }
+
       componentDidUpdate(previous) {
-        if (previous.snap !== this.props.snap && !this.dirty) this.sync(this.props.snap)
+        if (previous.snap !== this.props.snap && !this.dirty && !this.state.busy) this.sync(this.props.snap)
       }
 
       sync(snap) {
@@ -5182,17 +5637,17 @@ class FriendsPanel extends React.Component {
       }
 
       async save() {
-        this.dirty = false
         this.setState({ busy: true, note: '' })
         try {
           const data = await request('/settings', {
             method: 'POST',
             body: JSON.stringify({ owner: { qq: this.state.qq, requirements: this.state.requirements } }),
           })
+          if (!this.alive) return
+          this.dirty = false
           this.setState({ busy: false, note: '主人设置已保存', ...(data.snapshot?.owner ?? {}) })
         } catch (error) {
-          this.dirty = true
-          this.setState({ busy: false, note: `保存失败：${error.message}` })
+          if (this.alive) this.setState({ busy: false, note: `保存失败：${error.message}` })
         }
       }
 
@@ -5241,7 +5696,7 @@ class FriendsPanel extends React.Component {
             h('button', { type: 'button', className: 'bb-btn primary', disabled: this.state.busy, onClick: this.save }, '保存主人设置'),
             h('span', { className: 'bb-muted' }, '至少 5 位数字；留空 = 不绑定主人'),
           ),
-          note ? h('div', { className: 'bb-chip good' }, note) : null,
+          note ? h('div', { className: `bb-chip ${/失败|错误/.test(note) ? 'bad' : 'good'}` }, note) : null,
         )
       }
     }
@@ -5293,9 +5748,9 @@ class FriendsPanel extends React.Component {
       async reset() {
         try {
           await request('/usage/reset', { method: 'POST', body: '{}' })
-          await this.load()
+          if (this.alive) await this.load()
         } catch (error) {
-          this.setState({ error: error.message })
+          if (this.alive) this.setState({ error: error.message })
         }
       }
 
@@ -5538,10 +5993,27 @@ class FriendsPanel extends React.Component {
             body: JSON.stringify({ source: option.source, vendor: option.vendor, provider: option.provider, model: option.model }),
           })
           if (!this.alive) return
-          this.setState({ visionBusy: false, screenNote: `视觉已切到 ${option.label}`, vision: data.snapshot?.vision ?? this.state.vision })
+          const nextVision = data.snapshot?.vision ?? this.state.vision
+          this.setState({
+            visionBusy: false,
+            screenNote: `视觉已切到 ${option.label}`,
+            vision: nextVision,
+            visionDraft: nextVision
+              ? {
+                  enabled: nextVision.enabled,
+                  vendor: nextVision.vendor ?? '',
+                  provider: nextVision.provider ?? '',
+                  baseURL: nextVision.baseURL ?? '',
+                  apiKey: '',
+                  model: nextVision.model ?? '',
+                  maxPerHour: nextVision.maxPerHour ?? 20,
+                  screenCaptureEnabled: this.state.visionDraft?.screenCaptureEnabled === true,
+                }
+              : null,
+          })
           await this.load()
         } catch (error) {
-          this.setState({ visionBusy: false, screenNote: `切换失败：${error.message}` })
+          if (this.alive) this.setState({ visionBusy: false, screenNote: `切换失败：${error.message}` })
         }
       }
 
@@ -5569,10 +6041,11 @@ class FriendsPanel extends React.Component {
                 ? {
                   enabled: vision.enabled,
                   vendor: vision.vendor ?? '',
+                  provider: vision.provider ?? '',
                   baseURL: vision.baseURL ?? '',
                   apiKey: '',
-                  model: vision.model,
-                  maxPerHour: vision.maxPerHour,
+                  model: vision.model ?? '',
+                  maxPerHour: vision.maxPerHour ?? 20,
                   screenCaptureEnabled: state.bciAutomation?.screenCaptureEnabled === true,
                 }
               : null),
@@ -5592,9 +6065,9 @@ class FriendsPanel extends React.Component {
             method: 'POST',
             body: JSON.stringify({ toggle: true, channel: channel.key, enabled: !channel.enabled }),
           })
-          this.setState({ channels: data.channels ?? [] })
+          if (this.alive) this.setState({ channels: data.channels ?? [] })
         } catch (error) {
-          this.setState({ error: error.message })
+          if (this.alive) this.setState({ error: error.message })
         }
       }
 
@@ -5611,6 +6084,7 @@ class FriendsPanel extends React.Component {
               intensity: Number(this.state.levels[channel.key] ?? 0.6),
             }),
           })
+          if (!this.alive) return
           const result = data.result
           this.setState((prev) => ({ drafts: { ...prev.drafts, [channel.key]: '' } }))
           this.setState({
@@ -5620,7 +6094,7 @@ class FriendsPanel extends React.Component {
           })
           await this.load()
         } catch (error) {
-          this.setState({ note: `失败：${error.message}` })
+          if (this.alive) this.setState({ note: `失败：${error.message}` })
         }
       }
 
@@ -5638,12 +6112,13 @@ class FriendsPanel extends React.Component {
             method: 'POST',
             body: JSON.stringify({ adapter, source: 'auto', timeoutMs: channel.key === 'vision' ? 45000 : 12000, payload: { automatic: true } }),
           })
+          if (!this.alive) return
           this.setState({ screenNote: result.ok
             ? result.perception?.ok ? `${channel.label}已进入意识与记忆` : result.perception?.reason === 'duplicate-suppressed' ? '相同信号近期已记录，本次略过' : result.data?.notable === false ? '状态平稳，没有强制写入感知' : '采样完成'
             : result.error || '采样失败' })
           await this.load()
         } catch (error) {
-          this.setState({ screenNote: `采样失败：${error.message}` })
+          if (this.alive) this.setState({ screenNote: `采样失败：${error.message}` })
         } finally {
           if (this.alive) this.setState({ screenCaptureBusy: false })
         }
@@ -5652,14 +6127,18 @@ class FriendsPanel extends React.Component {
       async saveVision() {
         const draft = this.state.visionDraft
         if (!draft) return
-        this.setState({ note: '保存视觉配置…' })
+        this.setState({ screenNote: '保存视觉配置…' })
         const { screenCaptureEnabled, ...vision } = draft
         try {
           await request('/settings', { method: 'POST', body: JSON.stringify({ vision, autoSense: { screenCaptureEnabled: screenCaptureEnabled === true } }) })
           const data = await request('/state')
-          this.setState({ note: '视觉配置已保存；自动桌面采集' + (screenCaptureEnabled ? '已启用' : '已关闭'), vision: data.vision ?? this.state.vision })
+          if (!this.alive) return
+          this.setState({
+            screenNote: '视觉配置已保存；自动桌面采集' + (screenCaptureEnabled ? '已启用' : '已关闭'),
+            vision: data.vision ?? this.state.vision,
+          })
         } catch (error) {
-          this.setState({ note: `保存失败：${error.message}` })
+          if (this.alive) this.setState({ screenNote: `保存失败：${error.message}` })
         }
       }
 
@@ -5689,20 +6168,21 @@ class FriendsPanel extends React.Component {
         this.setState({ visionDraft: next, screenNote: '保存屏幕隐私设置…' })
         try {
           await request('/settings', { method: 'POST', body: JSON.stringify({ autoSense: { screenCaptureEnabled: enabled } }) })
+          if (!this.alive) return
           this.setState({ screenNote: enabled ? '已允许每 10 分钟本地截屏一次；关闭后立即停止' : '自动截屏已关闭' })
           await this.load()
         } catch (error) {
-          this.setState({ visionDraft: current, screenNote: '保存失败：' + error.message })
+          if (this.alive) this.setState({ visionDraft: current, screenNote: '保存失败：' + error.message })
         }
       }
 
       async testVision() {
-        this.setState({ note: '测试中…' })
+        this.setState({ screenNote: '测试看图中…' })
         try {
           const data = await request('/vision/test', { method: 'POST', body: '{}' })
-          this.setState({ note: `模型可用：${data.text}（${data.ms}ms）` })
+          if (this.alive) this.setState({ screenNote: `模型可用：${data.text}（${data.ms}ms）` })
         } catch (error) {
-          this.setState({ note: `测试失败：${String(error.message ?? error).replace(/^失败：/, '')}` })
+          if (this.alive) this.setState({ screenNote: `测试失败：${String(error.message ?? error).replace(/^失败：/, '')}` })
         }
       }
 
@@ -5710,10 +6190,11 @@ class FriendsPanel extends React.Component {
         const enabled = !(this.state.knowledge?.enabled === true)
         try {
           await request('/settings', { method: 'POST', body: JSON.stringify({ knowledge: { enabled } }) })
+          if (!this.alive) return
           this.setState({ note: enabled ? '知识库接口已打开' : '知识库接口已关闭' })
           await this.load()
         } catch (error) {
-          this.setState({ note: `切换失败：${error.message}` })
+          if (this.alive) this.setState({ note: `切换失败：${error.message}` })
         }
       }
 
@@ -5723,10 +6204,11 @@ class FriendsPanel extends React.Component {
             method: 'POST',
             body: JSON.stringify({ knowledge: { dir: this.state.knowledgeDir } }),
           })
+          if (!this.alive) return
           this.setState({ note: '知识库目录已更新' })
           await this.load()
         } catch (error) {
-          this.setState({ note: `目录保存失败：${error.message}` })
+          if (this.alive) this.setState({ note: `目录保存失败：${error.message}` })
         }
       }
 
@@ -5820,7 +6302,7 @@ class FriendsPanel extends React.Component {
                     h(
                       'span',
                       { className: 'bb-muted' },
-                      `当前：${this.state.vision?.vendor ? (this.state.vision.vendors ?? []).find((v) => v.id === this.state.vision.vendor)?.name ?? this.state.vision.vendor : '未绑定供应商'} · ${this.state.vision?.effectiveModel || '未设置模型'}`,
+                      `当前：${this.state.vision?.vendor ? ((this.state.vision.vendors ?? []).find((v) => v.id === this.state.vision.vendor)?.name ?? this.state.vision.vendor) : this.state.vision?.provider ? `DSH · ${this.state.vision.provider}` : '未绑定供应商'} · ${this.state.vision?.effectiveModel || '未设置模型'}`,
                     ),
                   ),
                   h(
@@ -5829,7 +6311,7 @@ class FriendsPanel extends React.Component {
                     h('span', { className: 'bb-muted' }, '模型（手动覆盖，留空 = 跟随供应商）'),
                     h('input', {
                       className: 'bb-input',
-                      value: this.state.visionDraft.model,
+                      value: this.state.visionDraft.model ?? '',
                       placeholder: '留空用供应商的模型；直连可填 spark-x2.6',
                       onChange: (event) => this.setState({ visionDraft: { ...this.state.visionDraft, model: event.target.value } }),
                     }),
@@ -5864,7 +6346,7 @@ class FriendsPanel extends React.Component {
                     h('input', {
                       className: 'bb-input',
                       type: 'number',
-                      value: this.state.visionDraft.maxPerHour,
+                      value: this.state.visionDraft.maxPerHour ?? 20,
                       onChange: (event) => this.setState({ visionDraft: { ...this.state.visionDraft, maxPerHour: Number(event.target.value) } }),
                     }),
                   ),
@@ -5888,15 +6370,17 @@ class FriendsPanel extends React.Component {
                     }),
                     '允许自动截屏（会发送给视觉模型，默认关闭）',
                   ),
-                  this.state.screenNote ? h('div', { className: 'bb-muted', role: 'status' }, this.state.screenNote) : null,
+                  this.state.screenNote
+                    ? h('div', { className: `bb-banner ${/失败|不能|错误|未/.test(this.state.screenNote) ? 'is-warn' : 'is-good'}`, style: { gridColumn: '1 / -1', marginBlockEnd: 0 }, role: 'status' }, this.state.screenNote)
+                    : null,
                 )
               : h('div', { className: 'bb-muted' }, '读取中…'),
             h(
               'div',
-              { className: 'bb-actions' },
+              { className: 'bb-actions', style: { marginBlockStart: '8px' } },
               h('button', { type: 'button', className: 'bb-btn primary', onClick: () => this.saveVision() }, '保存'),
               h('button', { type: 'button', className: 'bb-btn', onClick: () => this.testVision() }, '测试一下'),
-              h('span', { className: 'bb-muted' }, '对话模型在「设置」页里单独配'),
+              h('span', { className: 'bb-muted' }, '对话模型可在「供应商」页统一分配'),
             ),
           ),
           h(
@@ -5996,7 +6480,7 @@ class FriendsPanel extends React.Component {
                 ),
               ),
             ),
-            note ? h('div', { className: 'bb-chip good' }, note) : null,
+            note ? h('div', { className: `bb-chip ${/失败|错误/.test(note) ? 'bad' : 'good'}` }, note) : null,
             error ? h('div', { className: 'bb-error' }, error) : null,
           ),
           h(
@@ -6125,11 +6609,9 @@ class FriendsPanel extends React.Component {
   background: color-mix(in oklab, var(--dsw-alias-brand-primary) 14%, transparent);
 }
 .bb-saveBar {
-  position: sticky; inset-block-start: 0; z-index: 4;
   display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
-  padding: 8px 10px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 12px;
-  background: color-mix(in oklab, var(--dsw-alias-bg-base) 88%, transparent);
-  backdrop-filter: blur(6px);
+  padding: 9px 12px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 12px;
+  background: var(--dsw-alias-bg-layer-1);
 }
 .bb-persona { display: flex; flex-direction: column; gap: 8px; }
 .bb-friend { display: flex; flex-direction: column; gap: 6px; padding-block: 10px; border-block-end: 1px solid var(--dsw-alias-border-l1); }
@@ -6209,7 +6691,7 @@ class FriendsPanel extends React.Component {
   font-size: 13px;
   line-height: 1.55;
 }
-.bb-panel > * { inline-size: 100%; max-inline-size: 1120px; margin-inline: auto; }
+.bb-panel > :not(.bb-toast) { inline-size: 100%; max-inline-size: 1120px; margin-inline: auto; }
 .bb-head {
   display: flex; align-items: flex-start; gap: 14px; flex-wrap: wrap;
   padding: 16px 18px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 18px;
@@ -6453,19 +6935,64 @@ class FriendsPanel extends React.Component {
 .bb-supplierForm > summary { cursor: pointer; font-size: 12px; color: var(--dsw-alias-label-secondary); padding-block: 4px; }
 .bb-assignRow {
   display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
-  padding: 8px 0; border-block-end: 1px dashed var(--dsw-alias-border-l1);
+  padding: 9px 6px; border-block-end: 1px dashed var(--dsw-alias-border-l1); border-radius: 8px;
+}
+.bb-assignRow.is-dirty {
+  background: color-mix(in oklab, var(--dsw-alias-state-warn-primary) 7%, transparent);
 }
 .bb-assignRow:last-of-type { border-block-end: none; }
-.bb-assignName { display: flex; flex-direction: column; gap: 2px; min-inline-size: 120px; }
+.bb-assignName { display: flex; flex-direction: column; gap: 2px; min-inline-size: 160px; flex: 0 1 230px; }
 .bb-assignName strong { font-size: 12.5px; }
 .bb-assignName .bb-muted { font-size: 11px; }
+.bb-assignHint { font-size: 10.5px; color: var(--dsw-alias-label-secondary); opacity: .78; }
 .bb-assignControls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; flex: 1 1 320px; }
 .bb-assignControls .bb-select { flex: 1 1 140px; min-inline-size: 0; }
-.bb-supplierScroll { max-block-size: 340px; overflow: auto; }
+.bb-supplierScroll { max-block-size: 380px; overflow: auto; display: flex; flex-direction: column; gap: 6px; padding-inline-end: 2px; }
 .bb-supplierCompact {
-  border: 1px solid var(--dsw-alias-border-l1); border-radius: 10px; padding: 8px 10px; margin-block-end: 6px;
+  border: 1px solid var(--dsw-alias-border-l1); border-radius: 12px; padding: 10px 12px;
   background: var(--dsw-alias-bg-layer-2);
 }
+.bb-supplierCompact.is-current {
+  border-color: color-mix(in oklab, var(--dsw-alias-brand-primary) 52%, transparent);
+  box-shadow: inset 3px 0 0 var(--dsw-alias-brand-primary);
+}
+.bb-vendorEditor {
+  margin-block-start: 10px; padding: 12px; border-radius: 12px;
+  border: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-layer-2);
+}
+.bb-tabSep {
+  display: inline-block; inline-size: 1px; block-size: 18px; align-self: center;
+  margin-inline: 2px; background: var(--dsw-alias-border-l2); opacity: .7;
+}
+.bb-chipBtn { cursor: pointer; background: transparent; font: inherit; font-size: 11.5px; }
+.bb-chipBtn:hover { background: color-mix(in oklab, var(--dsw-alias-state-error-primary) 10%, transparent); }
+.bb-logicSummary {
+  display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
+}
+.bb-logicPill {
+  display: flex; flex-direction: column; gap: 2px; padding: 8px 10px; border-radius: 10px;
+  border: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-layer-2); font-size: 12px;
+}
+.bb-formGrid {
+  display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  margin-block-end: 10px;
+}
+.bb-switchGrid {
+  display: grid; gap: 8px 14px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 168px), 1fr));
+  padding: 10px 12px; border-radius: 12px; border: 1px solid var(--dsw-alias-border-l1);
+  background: var(--dsw-alias-bg-layer-2);
+}
+.bb-tuneGrid {
+  display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+}
+.bb-advanced {
+  margin-block-start: 10px; padding-block-start: 8px;
+  border-block-start: 1px dashed var(--dsw-alias-border-l1);
+}
+.bb-advanced > summary {
+  cursor: pointer; font-size: 12px; color: var(--dsw-alias-label-secondary); user-select: none;
+}
+.bb-advanced > summary:hover { color: var(--dsw-alias-label-primary); }
 .bb-feed { display: flex; flex-direction: column; gap: 8px; }
 .bb-log { display: flex; flex-direction: column; max-block-size: 320px; overflow: auto; }
 .bb-logRow { padding: 7px 0; border-block-end: 1px dashed var(--dsw-alias-border-l1); font-size: 11.5px; }
@@ -6483,7 +7010,7 @@ class FriendsPanel extends React.Component {
 .bb-steps { margin: 6px 0 0; padding-inline-start: 18px; font-size: 11.5px; }
 .bb-pre { white-space: pre-wrap; font-size: 10.5px; overflow: auto; }
 .bb-field { display: flex; align-items: center; gap: 8px; margin-block: 6px; }
-.bb-field > label { flex: 0 0 72px; font-size: 11.5px; color: var(--dsw-alias-label-secondary); }
+.bb-field > span { flex: 0 0 72px; font-size: 11.5px; color: var(--dsw-alias-label-secondary); }
 .bb-field > .bb-input { flex: 1 1 auto; }
 .bb-logicRow { padding-block: 8px; border-block-end: 1px dashed var(--dsw-alias-border-l1); }
 .bb-logicRow:last-child { border-block-end: none; }
@@ -6525,7 +7052,7 @@ class FriendsPanel extends React.Component {
   .bb-mind .bb-chips { margin-inline-start: 0; }
   .bb-mind .bb-tab { padding-inline: 8px; }
   .bb-mind .bb-field { flex-wrap: wrap; }
-  .bb-mind .bb-field > label { flex-basis: 100%; }
+  .bb-mind .bb-field > span { flex-basis: 100%; }
   .bb-mind .bb-cardHint { text-align: start; }
 }
 @media (max-width: 720px) {

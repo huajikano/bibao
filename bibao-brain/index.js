@@ -10,7 +10,7 @@
  * 这里没有任何 QQ / snowluma 协议代码：Phase 2 的感官与嘴由后续适配层挂载。
  */
 
-import { copyFile, appendFile, mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises'
+import { copyFile, appendFile, mkdir, readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
@@ -31,7 +31,10 @@ import { createSystemAdapter, createInteroceptionAdapter, createScreenCaptureAda
 import { TftAdapter, MotorModel } from './core/bci.js'
 import { BciHub, tftAdapter, screenVisionAdapter, biometricAdapter, knowledgeAdapter } from './core/bci-hub.js'
 import { KnowledgeBase } from './core/knowledge.js'
-import { ensureHands, handsAlive } from './core/hands.js'
+import { ensureHands, ensureHandsToken, handsAlive } from './core/hands.js'
+import { redactDeep, safeErrorMessage, rotateFileIfLarge } from './core/redact.js'
+import { SessionLockManager } from './core/session-lock.js'
+import { enrichOneBotMessage, shouldQuoteGroupReply } from './core/onebot-quote.js'
 import { createHash } from 'node:crypto'
 import { decideTft } from './core/tft.js'
 import { anchorsFor, anchorsFromWindows } from './core/layout.js'
@@ -247,7 +250,34 @@ export function apply(ctx, config = {}) {
   let inputAgent = null
   let handsTimer = null
   let outreachTimer = null
+  const sessionLocks = new SessionLockManager({ timeoutMs: 45_000 })
+  const seenImages = new Map()
+  let snowLogWrites = 0
   const auto = { running: false, step: 0, log: [], startedAt: 0, lastError: '', bought: 0 }
+
+  async function ensureInputAgent() {
+    if (!inputAgent) {
+      const token = await ensureHandsToken(dataDir)
+      inputAgent = new InputAgent({ token })
+    }
+    return inputAgent
+  }
+
+  async function pruneScreens(maxKeep = 10) {
+    try {
+      const dir = path.join(dataDir, 'screens')
+      const entries = await readdir(dir)
+      const shots = entries
+        .filter((name) => /^(?:auto|board|rec|shop|buy|look)-\d+\.(?:jpg|jpeg|png)$/i.test(name))
+        .sort()
+      if (shots.length <= maxKeep) return
+      for (const old of shots.slice(0, shots.length - maxKeep)) {
+        await unlink(path.join(dir, old)).catch(() => {})
+      }
+    } catch {
+      /* 清理失败不影响主流程 */
+    }
+  }
   let visionHour = { hour: -1, count: 0 }
   const lastAutoSenseAt = new Map()
   let autoSenseTimer = null
@@ -429,6 +459,9 @@ export function apply(ctx, config = {}) {
 
   /** 每个认知逻辑各自解析模型：逻辑级 DSH > 逻辑级供应商 > 逻辑级直连 > 默认供应商 > 默认直连 > DSH 默认 > 本地。 */
   function resolveLogic(name) {
+    if (settings.useLlm === false) {
+      return { llm: null, provider: '', model: '', source: 'local' }
+    }
     const base = settings.llm ?? DEFAULTS.llm
     const override = name === 'distill' && (!base.profiles?.distill || base.profiles.distill.enabled === false || !['baseURL','apiKey','model','provider','dsh','vendor'].some((key) => Boolean(base.profiles.distill[key])))
       ? base.profiles?.broca ?? {}
@@ -439,7 +472,7 @@ export function apply(ctx, config = {}) {
     const cfg = {
       baseURL: override.baseURL || vendor?.baseURL || base.baseURL,
       apiKey: override.apiKey || vendor?.apiKey || base.apiKey,
-      model: override.model || vendor?.models?.[0] || base.model,
+      model: override.model || (override.vendor ? vendor?.models?.[0] : (base.model || vendor?.models?.[0])) || base.model,
     }
     // 任何逻辑都可以直接选用 DSH 已保存的模型：经 DSH 的适配、限额与计量，不需要另存密钥。
     if (override.enabled !== false && override.dsh === true && override.provider && override.model && dsh && typeof dsh.stream === 'function') {
@@ -509,22 +542,28 @@ export function apply(ctx, config = {}) {
   }
 
   function schedulePersist(delay = 1200) {
-    if (saveTimer) clearTimeout(saveTimer)
-    saveTimer = setTimeout(() => {
-      saveTimer = null
+    if (saveTimer) {
+      clearTimeout(saveTimer)
+      timers.delete(saveTimer)
+    }
+    const current = setTimeout(() => {
+      if (saveTimer === current) saveTimer = null
+      timers.delete(current)
       void persist()
     }, delay)
-    if (typeof saveTimer.unref === 'function') saveTimer.unref()
-    timers.add(saveTimer)
+    saveTimer = current
+    if (typeof current.unref === 'function') current.unref()
+    timers.add(current)
   }
 
   async function boot() {
     // 手：插件自己负责起；起不来只记日志，永远不抛
     if (settings.game.autoStart === true && !handsTimer) {
       handsTimer = setInterval(() => {
-        void ensureHands({ log: (line) => void appendSnowLog({ at: Date.now(), kind: 'hands', line }).catch(() => {}) }).catch(() => {})
+        void ensureHands({ dataDir, log: (line) => void appendSnowLog({ at: Date.now(), kind: 'hands', line }).catch(() => {}) }).catch(() => {})
       }, 30000)
-      void ensureHands({ log: (line) => void appendSnowLog({ at: Date.now(), kind: 'hands', line }).catch(() => {}) }).catch(() => {})
+      if (typeof handsTimer.unref === 'function') handsTimer.unref()
+      void ensureHands({ dataDir, log: (line) => void appendSnowLog({ at: Date.now(), kind: 'hands', line }).catch(() => {}) }).catch(() => {})
     }
     // 已创建实例不等于启动完成：模型发现、注意力漏斗等仍可能在 await 之后。
     if (loading) return loading
@@ -824,6 +863,7 @@ export function apply(ctx, config = {}) {
         httpToken: settings.snowluma.httpToken,
         wsUrl: settings.snowluma.wsUrl,
         wsToken: settings.snowluma.wsToken,
+        configDir: settings.snowluma.configDir ?? '',
         wsMode: settings.snowluma.wsMode,
         wsServer: settings.snowluma.wsServer,
       },
@@ -871,6 +911,8 @@ export function apply(ctx, config = {}) {
         selfName: snow.selfName,
         httpBase: settings.snowluma.httpBase || snow.cfg?.httpBase || '',
         wsUrl: snow.cfg?.mode === 'reverse' ? snow.cfg.wsUrl : settings.snowluma.wsUrl || snow.cfg?.wsUrl || '',
+        savedHttpBase: settings.snowluma.httpBase || '',
+        savedWsUrl: settings.snowluma.wsUrl || '',
         configDir: settings.snowluma.configDir || '',
         mode: snow.cfg?.mode ?? 'client',
         hasHttpToken: Boolean(settings.snowluma.httpToken || snow.cfg?.httpToken),
@@ -1040,7 +1082,7 @@ export function apply(ctx, config = {}) {
     brain.sync()
     const focusGroup = funnel.get(message.groupId)
     if (message.images?.length && focusGroup?.layer === 'foveal') {
-      void perceiveImage(message)
+      void describeIncomingImages(message)
     }
     if (brain.attention.distracted && !message.atMe) {
       funnel.record({ kind: 'skip', group: funnel.get(message.groupId)?.name ?? '', text: message.text, reason: '在打游戏，没看手机' })
@@ -1232,7 +1274,10 @@ export function apply(ctx, config = {}) {
   async function appendSnowLog(entry) {
     try {
       await mkdir(dataDir, { recursive: true })
-      await appendFile(path.join(dataDir, 'snowluma-log.jsonl'), `${JSON.stringify(entry)}\n`, 'utf8')
+      const logFile = path.join(dataDir, 'snowluma-log.jsonl')
+      if (snowLogWrites % 50 === 0) await rotateFileIfLarge(logFile, 5 * 1024 * 1024)
+      snowLogWrites += 1
+      await appendFile(logFile, `${JSON.stringify(redactDeep(entry))}\n`, 'utf8')
     } catch {
       /* 日志写不进去不影响主流程 */
     }
@@ -1544,7 +1589,95 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  async function deliver(result, { targetId, groupId, dry = false, incoming = '' }) {
+  function imageCacheKey(image) {
+    return String(image?.fileId || image?.url || '')
+  }
+
+  function rememberSeenImage(key, entry) {
+    if (!key) return
+    seenImages.set(key, { at: Date.now(), ...entry })
+    if (seenImages.size > 100) seenImages.delete(seenImages.keys().next().value)
+  }
+
+  async function describeIncomingImages(message, { timeoutMs = 4500 } = {}) {
+    if (!settings.vision.enabled || !vision?.enabled || !snow.bridge) return []
+    const raw = [
+      ...(Array.isArray(message?.images) ? message.images.filter((img) => !img?.marked) : []),
+      ...(Array.isArray(message?.quotedImages) ? message.quotedImages : []),
+    ]
+    const seenKeys = new Set()
+    const candidates = []
+    for (const img of raw) {
+      const key = imageCacheKey(img)
+      if (!key || seenKeys.has(key)) continue
+      seenKeys.add(key)
+      candidates.push({ img, key })
+      if (candidates.length >= 2) break
+    }
+    if (!candidates.length) return []
+
+    const gists = []
+    const bridge = snow.bridge
+    for (const { img, key } of candidates) {
+      const cached = seenImages.get(key)
+      if (cached && Date.now() - cached.at < 5 * 60_000) {
+        if (cached.gist) {
+          gists.push(cached.gist)
+          continue
+        }
+        if (cached.promise) {
+          const waited = await Promise.race([cached.promise.catch(() => ''), wait(timeoutMs).then(() => '')])
+          if (waited) gists.push(waited)
+          continue
+        }
+      }
+      const hour = Math.floor(Date.now() / 3600_000)
+      if (visionHour.hour !== hour) visionHour = { hour, count: 0 }
+      if (visionHour.count >= settings.vision.maxPerHour) break
+      visionHour.count += 1
+
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), timeoutMs)
+      if (typeof timer.unref === 'function') timer.unref()
+      const task = (async () => {
+        try {
+          const media = await downloadQqSticker(img, bridge, controller.signal)
+          const seen = await vision.describe(stickerDataUrl(media), {
+            maxTokens: 160,
+            reasoningEffort: '',
+            signal: controller.signal,
+          })
+          const gist = String(seen?.text ?? '').replace(/\s+/g, ' ').trim().slice(0, 60)
+          if (gist) {
+            rememberSeenImage(key, { gist })
+            brain?.perceiveSense({ channel: 'vision', text: '看到一张图：' + gist, intensity: 0.4 })
+          } else {
+            seenImages.delete(key)
+          }
+          return gist
+        } catch {
+          seenImages.delete(key)
+          return ''
+        } finally {
+          clearTimeout(timer)
+        }
+      })()
+      if (!seenImages.get(key)?.gist) rememberSeenImage(key, { promise: task })
+      const gist = await task
+      if (gist) gists.push(gist)
+    }
+    return gists
+  }
+
+  function mergeVisualText(text, gists = []) {
+    if (!gists.length) return text
+    const desc = `[画面：${gists.join('；')}]`
+    const trimmed = String(text ?? '').trim()
+    if (!trimmed || trimmed === '[图片]') return desc
+    return `${trimmed} ${desc}`
+  }
+
+  async function deliver(result, { targetId, groupId, dry = false, incoming = '', replyTo = '' }) {
     const bubbles = result.dual?.bubbles ?? []
     const route = result.dual?.action_route
     if (dry) {
@@ -1582,42 +1715,53 @@ export function apply(ctx, config = {}) {
         })
         await appendSnowLog({ at: Date.now(), kind: 'poke-out', groupId: groupId ?? '', userId: targetId, group: Boolean(groupId), source: 'route' })
       } catch (error) {
-        snow.reason = `戳一戳失败：${error.message}`
+        snow.reason = `戳一戳失败：${safeErrorMessage(error, 120)}`
       }
       return
     }
-    const send = async (text, to) => {
+    const send = async (text, to, opts = {}, { forcePrivate = false } = {}) => {
+      const cleaned = String(text ?? '').trim()
+      if (!cleaned) return null
       try {
-        const id = groupId ? await snow.bridge.sendGroup(groupId, text) : await snow.bridge.sendPrivate(to, text)
-        await appendSnowLog({ at: Date.now(), kind: 'out', groupId: groupId ?? '', target: to ?? '', text, route: result.dual?.action_route })
+        const sendToGroup = Boolean(groupId) && !forcePrivate
+        if (!sendToGroup && !to) return null
+        const id = sendToGroup ? await snow.bridge.sendGroup(groupId, cleaned, '', opts) : await snow.bridge.sendPrivate(to, cleaned)
+        await appendSnowLog({ at: Date.now(), kind: 'out', groupId: sendToGroup ? groupId : '', target: to ?? '', text: cleaned, route: result.dual?.action_route })
         return id
       } catch (error) {
-        snow.reason = `发送失败：${error.message}`
+        snow.reason = `发送失败：${safeErrorMessage(error, 120)}`
         return null
       }
     }
     if (transfer) {
-      const to = result.dual?.transfer_target_qq
+      const to = String(result.dual?.transfer_target_qq ?? '').trim()
+      if (!to) return
       for (const text of gossip) {
+        if (!String(text ?? '').trim()) continue
         await wait(600 + text.length * 120)
-        await send(text, to)
+        await send(text, to, {}, { forcePrivate: true })
       }
       return
     }
     let previous = 0
     let firstId = null
+    let usedReply = false
     const sentText = []
     for (const step of result.motor ?? []) {
-      const delta = Math.max(0, step.delayMs - previous)
-      previous = step.delayMs
+      const stepText = String(step?.text ?? '').trim()
+      if (!stepText) continue
+      const delta = Math.max(0, (Number(step.delayMs) || 0) - previous)
+      previous = Number(step.delayMs) || previous
       await wait(delta)
-      const id = await send(step.text, targetId)
-      if (id != null) sentText.push(step.text)
+      const opts = !usedReply && groupId && replyTo ? { replyTo } : {}
+      const id = await send(stepText, targetId, opts)
+      if (opts.replyTo) usedReply = true
+      if (id != null) sentText.push(stepText)
       if (firstId === null) firstId = id
     }
     if ((result.motor ?? []).length) {
       // 犹豫的第三种：发完忍不住补一句
-      const tail = result.dual?.afterthought
+      const tail = String(result.dual?.afterthought ?? '').trim()
       if (tail) {
         await wait(1200)
         await send(tail, targetId)
@@ -1632,7 +1776,7 @@ export function apply(ctx, config = {}) {
         await snow.bridge.deleteMessage(firstId)
         await appendSnowLog({ at: Date.now(), kind: 'delete', groupId: groupId ?? '', target: targetId ?? '', messageId: firstId })
       } catch (error) {
-        snow.reason = `撤回失败：${error.message}`
+        snow.reason = `撤回失败：${safeErrorMessage(error, 120)}`
       }
     }
   }
@@ -1650,37 +1794,44 @@ export function apply(ctx, config = {}) {
     const proposal = brain.outreachProposal({ settings: settings.outreach })
     if (!proposal.ok || !proposal.targetId || !proposal.text) return
     try {
-      const id = await snow.bridge.sendPrivate(proposal.targetId, proposal.text)
-      brain.markOutreach({ proposal, at: brain.simMs })
-      schedulePersist()
-      await appendSnowLog({
-        at: Date.now(),
-        kind: 'outreach',
-        target: proposal.targetId,
-        name: proposal.targetName,
-        text: proposal.text,
-        reason: proposal.reason,
-        messageId: id,
+      await sessionLocks.run(`private:${proposal.targetId}`, async () => {
+        if (!snow.bridge) return
+        const id = await snow.bridge.sendPrivate(proposal.targetId, proposal.text)
+        brain.markOutreach({ proposal, at: brain.simMs })
+        schedulePersist()
+        await appendSnowLog({
+          at: Date.now(),
+          kind: 'outreach',
+          target: proposal.targetId,
+          name: proposal.targetName,
+          text: proposal.text,
+          reason: proposal.reason,
+          messageId: id,
+        })
       })
     } catch (error) {
-      await appendSnowLog({ at: Date.now(), kind: 'outreach-error', target: proposal.targetId, error: String(error?.message ?? error).slice(0, 160) })
+      await appendSnowLog({ at: Date.now(), kind: 'outreach-error', target: proposal.targetId, error: safeErrorMessage(error, 160) })
     }
   }
 
   async function respondPrivate(message) {
     await boot()
-    brain.sync()
-    const result = await brain.perceive({
-      entityId: message.senderId,
-      entityName: message.senderName,
-      text: message.text,
-      channel: 'private',
-      knowledge: await knowledgeFor(message.text),
-      isOwner: Boolean(settings.owner.qq) && String(message.senderId) === String(settings.owner.qq),
-      ownerRequirements: settings.owner.requirements,
+    return sessionLocks.run(`private:${message.senderId}`, async () => {
+      brain.sync()
+      const visualGists = await describeIncomingImages(message)
+      const incomingText = mergeVisualText(message.text, visualGists)
+      const result = await brain.perceive({
+        entityId: message.senderId,
+        entityName: message.senderName,
+        text: incomingText,
+        channel: 'private',
+        knowledge: await knowledgeFor(incomingText),
+        isOwner: Boolean(settings.owner.qq) && String(message.senderId) === String(settings.owner.qq),
+        ownerRequirements: settings.owner.requirements,
+      })
+      schedulePersist()
+      await deliver(result, { targetId: message.senderId, incoming: incomingText })
     })
-    schedulePersist()
-    await deliver(result, { targetId: message.senderId, incoming: message.text })
   }
 
   async function snowFlush(key, { dry = false } = {}) {
@@ -1703,52 +1854,64 @@ export function apply(ctx, config = {}) {
       await appendSnowLog({ at: Date.now(), kind: 'read-only', groupId: group.id, layer: group.layer, text: message.text })
       return skipped
     }
-    brain.sync()
-    const result = await brain.perceive({
-      entityId: message.senderId,
-      entityName: message.senderName,
-      text: message.text,
-      channel: 'group',
-      atMe: Boolean(message.atMe),
-      // 已经分到焦点注视的群，注意力本来就落在那里；被 @ 再额外加权，
-      // 否则真机上大多数群消息会卡在点火阈值下面，一句话都不回。
-      priority: message.atMe ? 0.35 : group?.layer === 'foveal' ? 0.25 : 0.06,
-      groupId: group?.id,
-      groupName: group?.name,
-      knowledge: await knowledgeFor(message.text),
-      isOwner: Boolean(settings.owner.qq) && String(message.senderId) === String(settings.owner.qq),
-      ownerRequirements: settings.owner.requirements,
+    return sessionLocks.run(`group:${group?.id ?? message.groupId ?? key}`, async () => {
+      brain.sync()
+      const visualGists = await describeIncomingImages(message)
+      const incomingText = mergeVisualText(message.text, visualGists)
+      const result = await brain.perceive({
+        entityId: message.senderId,
+        entityName: message.senderName,
+        text: incomingText,
+        channel: 'group',
+        atMe: Boolean(message.atMe),
+        // 已经分到焦点注视的群，注意力本来就落在那里；被 @ 再额外加权，
+        // 否则真机上大多数群消息会卡在点火阈值下面，一句话都不回。
+        priority: message.atMe ? 0.35 : group?.layer === 'foveal' ? 0.25 : 0.06,
+        groupId: group?.id,
+        groupName: group?.name,
+        knowledge: await knowledgeFor(incomingText),
+        isOwner: Boolean(settings.owner.qq) && String(message.senderId) === String(settings.owner.qq),
+        ownerRequirements: settings.owner.requirements,
+      })
+      schedulePersist()
+      funnel.record({
+        kind: 'brain',
+        group: group?.name ?? '',
+        route: result.dual?.action_route,
+        inner: result.dual?.inner_monologue ?? '',
+        bubbles: result.dual?.bubbles ?? [],
+      })
+      await appendSnowLog({
+        at: Date.now(),
+        kind: 'decide',
+        group: group?.name ?? '',
+        sender: message.senderName,
+        text: incomingText,
+        route: result.dual?.action_route,
+        inner: result.dual?.inner_monologue ?? '',
+        bubbles: result.dual?.bubbles ?? [],
+      })
+      const replyTo = shouldQuoteGroupReply({
+        kind: 'group',
+        messageId: message.messageId,
+        senderId: message.senderId,
+        recentBuffer: group?.buffer ?? [],
+      })
+        ? String(message.messageId)
+        : ''
+      await deliver(result, { groupId: group?.id, targetId: message.senderId, dry, incoming: incomingText, replyTo })
+      return {
+        stage: 'ok',
+        ignited: result.ignited,
+        reason: result.reason ?? '',
+        route: result.dual?.action_route ?? 'SILENT_SKIP',
+        salience: result.salience,
+        theta: result.theta,
+        bubbles: result.dual?.bubbles ?? [],
+        inner: result.dual?.inner_monologue ?? '',
+        dry,
+      }
     })
-    schedulePersist()
-    funnel.record({
-      kind: 'brain',
-      group: group?.name ?? '',
-      route: result.dual?.action_route,
-      inner: result.dual?.inner_monologue ?? '',
-      bubbles: result.dual?.bubbles ?? [],
-    })
-    await appendSnowLog({
-      at: Date.now(),
-      kind: 'decide',
-      group: group?.name ?? '',
-      sender: message.senderName,
-      text: message.text,
-      route: result.dual?.action_route,
-      inner: result.dual?.inner_monologue ?? '',
-      bubbles: result.dual?.bubbles ?? [],
-    })
-    await deliver(result, { groupId: group?.id, targetId: message.senderId, dry, incoming: message.text })
-    return {
-      stage: 'ok',
-      ignited: result.ignited,
-      reason: result.reason ?? '',
-      route: result.dual?.action_route ?? 'SILENT_SKIP',
-      salience: result.salience,
-      theta: result.theta,
-      bubbles: result.dual?.bubbles ?? [],
-      inner: result.dual?.inner_monologue ?? '',
-      dry,
-    }
   }
 
   function scheduleSnowFlush(key, dueAt) {
@@ -1925,9 +2088,10 @@ export function apply(ctx, config = {}) {
     return message.kind === 'group' && settings.vision.enabled && vision?.enabled
   }
 
-  async function captureSticker(message, image, key, controller, bridge) {
+  async function captureSticker(message, image, key, controller, bridge, onGist = () => {}) {
     const destination = { groupId: message.groupId, targetId: message.senderId }
     const allowed = () => !controller.signal.aborted && snow.bridge === bridge && settings.snowluma.stickers !== false && stickerChannelAllowed(destination, true)
+    let resolvedGist = ''
     try {
       const media = await downloadQqSticker(image, bridge, controller.signal)
       if (!allowed()) return
@@ -1947,6 +2111,8 @@ export function apply(ctx, config = {}) {
             description = seen
           }
           if (seen?.gist) {
+            resolvedGist = seen.gist
+            rememberSeenImage(imageCacheKey(image), { gist: seen.gist })
             brain.perceiveSense({ channel: 'vision', text: '看到一张图：' + seen.gist, intensity: 0.4 })
           }
           if (!seen && !image.marked) throw new Error('视觉模型暂时无法识别图片')
@@ -1968,6 +2134,7 @@ export function apply(ctx, config = {}) {
       stickerActivity.lastCollectError = '这张图片未能收藏，请检查 QQ 下载链接、图片格式和大小'
       await appendSnowLog({ at: Date.now(), kind: 'sticker-collect-error' })
     } finally {
+      onGist(resolvedGist)
       stickerWorkers.delete(controller)
     }
   }
@@ -1993,7 +2160,15 @@ export function apply(ctx, config = {}) {
       stickerHour.count++
       const controller = new AbortController()
       stickerWorkers.add(controller)
-      void captureSticker(message, image, key, controller, snow.bridge)
+      let finishGist = () => {}
+      if (!image.marked && canAnalyzeGroupImage(message)) {
+        const imgKey = imageCacheKey(image)
+        if (imgKey) {
+          const gistPromise = new Promise((resolve) => { finishGist = resolve })
+          rememberSeenImage(imgKey, { promise: gistPromise })
+        }
+      }
+      void captureSticker(message, image, key, controller, snow.bridge, finishGist)
     }
   }
 
@@ -2107,7 +2282,12 @@ export function apply(ctx, config = {}) {
         const bench = Number(info?.bench ?? 0) || 0
         const cards = (Array.isArray(info?.cards) ? info.cards : [])
           .filter((card) => Number.isFinite(Number(card?.x)))
-          .map((card) => ({ name: String(card?.name ?? ''), x: Math.round(Number(card.x) * size.width), y: Math.round(Number(card.y) * size.height) }))
+          .map((card) => ({
+            name: String(card?.name ?? ''),
+            cost: Number(card?.cost ?? 1) || 1,
+            x: Math.round(Number(card.x) * size.width),
+            y: Math.round(Number(card.y) * size.height),
+          }))
         auto.cards = cards
         auto.lastPlan = scene === 'shop' ? 'shop' : 'other'
         if (scene === 'augment') {
@@ -2154,8 +2334,8 @@ export function apply(ctx, config = {}) {
             if (!auto.running) break
             if (action.type === 'buy' && cards[action.slot]) {
               const card = cards[action.slot]
-              const x = Math.round(Number(card.x) * size.width)
-              const y = Math.round(Number(card.y) * size.height)
+              const x = card.x <= 1 ? Math.round(Number(card.x) * size.width) : Math.round(Number(card.x))
+              const y = card.y <= 1 ? Math.round(Number(card.y) * size.height) : Math.round(Number(card.y))
               await inputAgent.click(x, y)
               auto.bought += 1
               await appendSnowLog({ at: Date.now(), kind: 'auto-buy', name: String(card.name ?? ''), x, y, gold }).catch(() => {})
@@ -2235,6 +2415,7 @@ export function apply(ctx, config = {}) {
           await sleep(1500)
         }
         await sleep(1200)
+        if (auto.step % 5 === 0) void pruneScreens(10)
       } catch (error) {
         auto.lastError = String(error?.message ?? error).slice(0, 160)
         auto.log.push({ at: Date.now(), step: auto.step, error: auto.lastError })
@@ -2253,7 +2434,7 @@ export function apply(ctx, config = {}) {
       await perceivePoke(event)
       return
     }
-    const message = SnowlumaBridge.normalize(event, snow.cfg.selfId)
+    let message = SnowlumaBridge.normalize(event, snow.cfg.selfId)
     if (!message) return
     if (snow.bridge) snow.bridge.stats.messages += 1
     snow.lastEvent = { ...message, at: Date.now() }
@@ -2262,11 +2443,23 @@ export function apply(ctx, config = {}) {
     if (message.kind === 'private') {
       // 测试期只认群，不理私聊
       if (!settings.snowluma.allowPrivate) return
+      if (message.replyId || message.forwardIds?.length) {
+        message = await enrichOneBotMessage(message, { bridge: snow.bridge, selfId: snow.cfg.selfId })
+      }
+      if (message.records?.length && brain?.senses?.isEnabled('hearing')) {
+        brain.perceiveSense({ channel: 'hearing', text: `${message.senderName}发来一段语音`, intensity: 0.35 })
+      }
       await respondPrivate(message)
       return
     }
     const allowed = (settings.snowluma.allowGroups ?? []).map(String)
     if (allowed.length && !allowed.includes(String(message.groupId))) return
+    if (message.replyId || message.forwardIds?.length) {
+      message = await enrichOneBotMessage(message, { bridge: snow.bridge, selfId: snow.cfg.selfId })
+    }
+    if (message.records?.length && brain?.senses?.isEnabled('hearing')) {
+      brain.perceiveSense({ channel: 'hearing', text: `${message.senderName}在群里发了一段语音`, intensity: 0.35 })
+    }
     if (!funnel.get(message.groupId)) {
       funnel.addGroup({ id: message.groupId, name: `群 ${message.groupId}`, layer: 'muted', pinned: true })
     }
@@ -2870,6 +3063,7 @@ export function apply(ctx, config = {}) {
       // 视觉可选模型：DSH 里能看图的模型 + 自定义供应商的模型，一份下拉
       path: '/vision/models', methods: ['GET'],
       handler: async () => {
+        await boot()
         const options = []
         for (const vendor of vendorList()) {
           if (!vendor.baseURL) continue
@@ -2932,6 +3126,7 @@ export function apply(ctx, config = {}) {
       // 视觉用哪个模型：一条请求换掉，顺手打开开关
       path: '/vision/use', methods: ['POST'],
       handler: async (request) => {
+        await boot()
         const body = await readBody(request)
         const source = String(body.source ?? 'custom')
         const model = String(body.model ?? '').trim()
@@ -2973,6 +3168,7 @@ export function apply(ctx, config = {}) {
       // 自动获取模型：DSH 来源走适配器目录，自建供应商直接打 {baseURL}/models
       path: '/suppliers/models', methods: ['POST'],
       handler: async (request) => {
+        await boot()
         const body = await readBody(request)
         const source = String(body.source ?? 'custom')
         const id = String(body.id ?? '').trim()
@@ -3010,59 +3206,129 @@ export function apply(ctx, config = {}) {
             vendors: vendorsPublic(),
           })
         } catch (error) {
-          return fail(`获取模型失败：${error?.message ?? error}`, 502)
+          return fail(`获取模型失败：${safeErrorMessage(error, 140)}`, 502)
         }
       },
     },
     {
-      // 统一分配：source = dsh | custom，scope = default | all | 逻辑名 | vision
-      path: '/suppliers/assign', methods: ['POST'],
+      // 供应商连通性快速探活：DSH 核对注册与模型数，自定义供应商测 {baseURL}/models
+      path: '/suppliers/test', methods: ['POST'],
       handler: async (request) => {
+        await boot()
         const body = await readBody(request)
         const source = String(body.source ?? 'custom')
         const id = String(body.id ?? '').trim()
-        const model = String(body.model ?? '').trim()
-        const scope = String(body.scope ?? 'default')
         if (!id) return fail('要指定供应商', 400)
-        if (source === 'dsh') {
-          if (scope === 'vision') return fail('视觉需要兼容 OpenAI 的端点，请在「供应商」页用自定义供应商给视觉用', 400)
-          const dsh = ctx.get('llm')
-          if (typeof dsh?.listProviders === 'function' && !dsh.listProviders().some((row) => row.id === id)) {
-            return fail(`DSH 里没有注册来源「${id}」`, 400)
+        const startedAt = Date.now()
+        try {
+          if (source === 'dsh') {
+            const dsh = ctx.get('llm')
+            const registered = typeof dsh?.listProviders === 'function' ? dsh.listProviders().some((row) => row.id === id) : true
+            if (!registered) return fail(`DSH 里未启用来源「${id}」，请先在 DSH 模型设置里登录或启用`, 400)
+            const catalog = await readDshModelCatalog(dsh, { provider: id, settings: ctx.get('settings') })
+            const modelsCount = (catalog.models ?? []).length
+            return json({
+              ok: true,
+              source: 'dsh',
+              id,
+              modelsCount,
+              latencyMs: Date.now() - startedAt,
+              note: modelsCount ? `已连接，读到 ${modelsCount} 个模型` : (catalog.note || '已注册，但未列出模型'),
+            })
           }
-          if (!model) return fail('要指定模型', 400)
-          const pick = { provider: id, model, dsh: true, enabled: true, vendor: '', baseURL: '', apiKey: '' }
-          if (scope === 'default' || scope === 'all') {
-            settings.useLlm = true
-            settings.provider = id
-            settings.model = model
-            settings.llm.baseURL = ''
-            settings.llm.model = ''
-          }
-          if (scope === 'all') {
-            settings.llm.profiles = settings.llm.profiles ?? {}
-            for (const name of LOGICS) {
-              if (name === 'funnel' || name === 'ignition') continue
-              settings.llm.profiles[name] = { ...(settings.llm.profiles[name] ?? {}), ...pick }
-            }
-          } else if (scope !== 'default' && LOGICS.includes(scope)) {
-            settings.llm.profiles = settings.llm.profiles ?? {}
-            settings.llm.profiles[scope] = { ...(settings.llm.profiles[scope] ?? {}), ...pick }
-          }
-        } else {
           const vendor = vendorById(id)
           if (!vendor) return fail('没有这个供应商', 404)
-          const resolvedModel = model || vendor.models?.[0] || ''
+          const base = String(vendor.baseURL || '').replace(/\/(chat\/completions|completions)\/?$/i, '').replace(/\/+$/, '')
+          if (!base) return fail('这个供应商还没有 baseURL', 400)
+          const response = await fetch(`${base}/models`, {
+            headers: vendor.apiKey ? { authorization: `Bearer ${vendor.apiKey}`, accept: 'application/json' } : { accept: 'application/json' },
+            signal: AbortSignal.timeout(10000),
+          })
+          if (!response.ok) return fail(`端点返回 HTTP ${response.status}`, 502)
+          const payload = await response.json().catch(() => null)
+          const rows = Array.isArray(payload?.data) ? payload.data : Array.isArray(payload) ? payload : []
+          return json({
+            ok: true,
+            source: 'custom',
+            id,
+            modelsCount: rows.length,
+            latencyMs: Date.now() - startedAt,
+            note: `连通正常（${Date.now() - startedAt}ms，${rows.length} 个模型）`,
+          })
+        } catch (error) {
+          return fail(`连通性测试失败：${safeErrorMessage(error, 140)}`, 502)
+        }
+      },
+    },
+    {
+      // 统一分配：source = dsh | custom | ''（clear），scope = default | all | 逻辑名 | vision
+      path: '/suppliers/assign', methods: ['POST'],
+      handler: async (request) => {
+        await boot()
+        const body = await readBody(request)
+        const source = String(body.source ?? '').trim()
+        const id = String(body.id ?? '').trim()
+        const model = String(body.model ?? '').trim()
+        const scope = String(body.scope ?? 'default')
+        const clear = body.clear === true || (!source && !id)
+
+        if (clear) {
           if (scope === 'vision') {
-            settings.vision.vendor = id
-            settings.vision.model = resolvedModel
-            settings.vision.baseURL = ''
-            settings.vision.apiKey = ''
+            settings.vision = { ...settings.vision, enabled: false, vendor: '', provider: '', model: '', baseURL: '', apiKey: '' }
+            vision = buildVision()
+          } else if (scope === 'default') {
+            settings.vendor = ''
+            settings.provider = ''
+            settings.model = ''
+            settings.llm.baseURL = ''
+            settings.llm.model = ''
+          } else if (LOGICS.includes(scope)) {
+            settings.llm.profiles = settings.llm.profiles ?? {}
+            settings.llm.profiles[scope] = { enabled: true, vendor: '', provider: '', dsh: false, baseURL: '', apiKey: '', model: '' }
           } else {
-            const pick = { vendor: id, model: resolvedModel, enabled: true, dsh: false, provider: '', baseURL: '', apiKey: '' }
+            return fail('不支持清除该范围', 400)
+          }
+          await mkdir(dataDir, { recursive: true })
+          await writeFile(settingsFile, JSON.stringify(persistedSettings()), 'utf8')
+          refreshLlm()
+          return json({ ok: true, snapshot: snapshot() })
+        }
+
+        if (!id) return fail('要指定供应商', 400)
+        if (source === 'dsh') {
+          const dsh = ctx.get('llm')
+          if (typeof dsh?.listProviders === 'function' && !dsh.listProviders().some((row) => row.id === id)) {
+            return fail(`DSH 里没有注册来源「${id}」，请先在 DSH 模型设置里启用它`, 400)
+          }
+          let resolvedModel = model
+          if (!resolvedModel) {
+            const catalog = await readDshModelCatalog(dsh, { provider: id, settings: ctx.get('settings') }).catch(() => ({ models: [] }))
+            resolvedModel = String(catalog.models?.[0]?.id ?? '').trim()
+          }
+          if (!resolvedModel) return fail('要指定模型（该来源未返回可用模型）', 400)
+          if (scope === 'vision') {
+            if (!ctx.get('attachments')?.saveImage) {
+              return fail('当前 DSH 未提供附件服务，请在「供应商」页用自定义供应商给视觉用', 400)
+            }
+            settings.vision = {
+              ...settings.vision,
+              enabled: true,
+              provider: id,
+              model: resolvedModel,
+              vendor: '',
+              baseURL: '',
+              apiKey: '',
+            }
+            vision = buildVision()
+          } else {
+            const pick = { provider: id, model: resolvedModel, dsh: true, enabled: true, vendor: '', baseURL: '', apiKey: '' }
             if (scope === 'default' || scope === 'all') {
-              settings.vendor = id
               settings.useLlm = true
+              settings.vendor = ''
+              settings.provider = id
+              settings.model = resolvedModel
+              settings.llm.baseURL = ''
+              settings.llm.model = ''
             }
             if (scope === 'all') {
               settings.llm.profiles = settings.llm.profiles ?? {}
@@ -3071,6 +3337,47 @@ export function apply(ctx, config = {}) {
                 settings.llm.profiles[name] = { ...(settings.llm.profiles[name] ?? {}), ...pick }
               }
             } else if (scope !== 'default' && LOGICS.includes(scope)) {
+              settings.useLlm = true
+              settings.llm.profiles = settings.llm.profiles ?? {}
+              settings.llm.profiles[scope] = { ...(settings.llm.profiles[scope] ?? {}), ...pick }
+            }
+          }
+        } else {
+          const vendor = vendorById(id)
+          if (!vendor) return fail('没有这个供应商', 404)
+          if (!vendor.baseURL) return fail('这个供应商还没填 baseURL', 400)
+          if (!vendor.apiKey) return fail('这个供应商还没填 apiKey', 400)
+          const resolvedModel = model || vendor.models?.[0] || ''
+          if (!resolvedModel) return fail('这个供应商还没有可用模型，请先「获取/刷新模型」或在编辑里填写', 400)
+          if (scope === 'vision') {
+            settings.vision = {
+              ...settings.vision,
+              enabled: true,
+              vendor: id,
+              provider: '',
+              model: resolvedModel,
+              baseURL: '',
+              apiKey: '',
+            }
+            vision = buildVision()
+          } else {
+            const pick = { vendor: id, model: resolvedModel, enabled: true, dsh: false, provider: '', baseURL: '', apiKey: '' }
+            if (scope === 'default' || scope === 'all') {
+              settings.vendor = id
+              settings.useLlm = true
+              settings.provider = ''
+              settings.model = ''
+              settings.llm.baseURL = ''
+              settings.llm.model = resolvedModel
+            }
+            if (scope === 'all') {
+              settings.llm.profiles = settings.llm.profiles ?? {}
+              for (const name of LOGICS) {
+                if (name === 'funnel' || name === 'ignition') continue
+                settings.llm.profiles[name] = { ...(settings.llm.profiles[name] ?? {}), ...pick }
+              }
+            } else if (scope !== 'default' && LOGICS.includes(scope)) {
+              settings.useLlm = true
               settings.llm.profiles = settings.llm.profiles ?? {}
               settings.llm.profiles[scope] = { ...(settings.llm.profiles[scope] ?? {}), ...pick }
             }
@@ -3086,6 +3393,7 @@ export function apply(ctx, config = {}) {
       // 供应商账本：集中增删改查。密钥只落本机、只回掩码。
       path: '/vendors', methods: ['GET', 'POST', 'DELETE'],
       handler: async (request) => {
+        await boot()
         const method = request.method
         if (method === 'GET') {
           return json({ vendors: vendorsPublic(), current: settings.vendor || '' })
@@ -3097,10 +3405,21 @@ export function apply(ctx, config = {}) {
           const before = vendorList().length
           settings.providers = vendorList().filter((row) => row?.id !== id)
           if (settings.providers.length === before) return fail('没有这个供应商', 404)
-          if (settings.vendor === id) settings.vendor = ''
+          if (settings.vendor === id) {
+            settings.vendor = ''
+            settings.llm.model = ''
+          }
+          if (settings.vision?.vendor === id) {
+            settings.vision.vendor = ''
+            settings.vision.model = ''
+            vision = buildVision()
+          }
           settings.llm.profiles = settings.llm.profiles ?? {}
           for (const key of Object.keys(settings.llm.profiles)) {
-            if (settings.llm.profiles[key]?.vendor === id) settings.llm.profiles[key].vendor = ''
+            if (settings.llm.profiles[key]?.vendor === id) {
+              settings.llm.profiles[key].vendor = ''
+              settings.llm.profiles[key].model = ''
+            }
           }
           await mkdir(dataDir, { recursive: true })
           await writeFile(settingsFile, JSON.stringify(persistedSettings()), 'utf8')
@@ -3125,7 +3444,14 @@ export function apply(ctx, config = {}) {
         const list = vendorList().filter((item) => item?.id !== id)
         list.push(row)
         settings.providers = list
-        if (body.makeDefault === true) settings.vendor = id
+        if (body.makeDefault === true) {
+          settings.vendor = id
+          settings.provider = ''
+          settings.model = ''
+          settings.llm.baseURL = ''
+          settings.llm.model = models[0] ?? ''
+          if (apiKey && models.length) settings.useLlm = true
+        }
         await mkdir(dataDir, { recursive: true })
         await writeFile(settingsFile, JSON.stringify(persistedSettings()), 'utf8')
         refreshLlm()
@@ -3136,6 +3462,7 @@ export function apply(ctx, config = {}) {
       // 把某个供应商用起来：scope = default / all / 单个逻辑
       path: '/llm/use-vendor', methods: ['POST'],
       handler: async (request) => {
+        await boot()
         const body = await readBody(request)
         const vendor = vendorById(body.vendor)
         if (!vendor) return fail('没有这个供应商', 404)
@@ -3147,6 +3474,10 @@ export function apply(ctx, config = {}) {
         if (scope === 'default' || scope === 'all') {
           settings.vendor = vendor.id
           settings.useLlm = true
+          settings.provider = ''
+          settings.model = ''
+          settings.llm.baseURL = ''
+          settings.llm.model = vendor.models?.[0] ?? ''
         }
         if (scope === 'all') {
           settings.llm.profiles = settings.llm.profiles ?? {}
@@ -3155,6 +3486,7 @@ export function apply(ctx, config = {}) {
             settings.llm.profiles[name] = { ...(settings.llm.profiles[name] ?? {}), ...pick }
           }
         } else if (scope !== 'default' && LOGICS.includes(scope)) {
+          settings.useLlm = true
           settings.llm.profiles = settings.llm.profiles ?? {}
           settings.llm.profiles[scope] = { ...(settings.llm.profiles[scope] ?? {}), ...pick }
         }
@@ -3228,6 +3560,7 @@ export function apply(ctx, config = {}) {
             settings.llm.profiles[name] = { ...(settings.llm.profiles[name] ?? {}), ...pick }
           }
         } else if (scope !== 'default' && LOGICS.includes(scope)) {
+          settings.useLlm = true
           settings.llm.profiles = settings.llm.profiles ?? {}
           settings.llm.profiles[scope] = { ...(settings.llm.profiles[scope] ?? {}), ...pick }
         }
@@ -3332,6 +3665,7 @@ export function apply(ctx, config = {}) {
       path: '/biography/generate',
       methods: ['POST'],
       handler: async (request) => {
+        await boot()
         const body = await readBody(request)
         const seed = body.seed ?? {}
         const llms = llmNow()
@@ -3555,7 +3889,7 @@ export function apply(ctx, config = {}) {
       handler: async (request) => {
         await boot()
         if (!settings.game.control) return fail('手还没解锁', 403)
-        if (!inputAgent) inputAgent = new InputAgent()
+        await ensureInputAgent()
         if (!(await inputAgent.ping())) return fail('手还没启动', 503)
         const body = await readBody(request)
         const layout = settings.game.layout ?? {}
@@ -3579,7 +3913,7 @@ export function apply(ctx, config = {}) {
       handler: async (request) => {
         await boot()
         if (!vision) return fail('视觉模型没配置', 400)
-        if (!inputAgent) inputAgent = new InputAgent()
+        await ensureInputAgent()
         if (!(await inputAgent.ping())) return fail('手还没启动', 503)
         const body = await readBody(request)
         const row = Math.max(0, Math.min(3, Number(body.row ?? 1)))
@@ -3615,7 +3949,7 @@ export function apply(ctx, config = {}) {
       methods: ['POST'],
       handler: async () => {
         await boot()
-        if (!inputAgent) inputAgent = new InputAgent()
+        await ensureInputAgent()
         if (!(await inputAgent.ping())) return fail('手还没启动', 503)
         const list = (await inputAgent.request('/windows')).list ?? []
         const anchors = anchorsFromWindows(list, settings.game.window ?? 'TFT')
@@ -3659,7 +3993,7 @@ export function apply(ctx, config = {}) {
           }
           if (auto.running) return json({ ok: true, running: true, note: '已经在跑了' })
           settings.game.control = true
-          if (!inputAgent) inputAgent = new InputAgent()
+          await ensureInputAgent()
           if (!(await inputAgent.ping())) return fail('手还没启动：双击 bibao-brain/bin/start-hands.bat', 503)
           auto.running = true
           auto.startedAt = Date.now()
@@ -3681,7 +4015,7 @@ export function apply(ctx, config = {}) {
       handler: async () => {
         await boot()
         if (!vision) return fail('视觉模型没配置', 400)
-        if (!inputAgent) inputAgent = new InputAgent()
+        await ensureInputAgent()
         if (!(await inputAgent.ping())) return fail('手还没启动：双击 bibao-brain/bin/start-hands.bat', 503)
         const file = path.join(dataDir, 'screens', `shop-${Date.now()}.jpg`)
         await mkdir(path.dirname(file), { recursive: true })
@@ -3719,7 +4053,7 @@ export function apply(ctx, config = {}) {
       handler: async (request) => {
         await boot()
         if (!settings.game.control) return fail('手还没解锁：先在设置里打开「允许操作」', 403)
-        if (!inputAgent) inputAgent = new InputAgent()
+        await ensureInputAgent()
         if (!(await inputAgent.ping())) return fail('手还没启动：双击 bibao-brain/bin/start-hands.bat', 503)
         const body = await readBody(request)
         const slot = Math.max(0, Math.min(4, Number(body.slot ?? 0)))
@@ -3754,7 +4088,7 @@ export function apply(ctx, config = {}) {
       handler: async (request) => {
         await boot()
         if (!vision) return fail('视觉模型没配置', 400)
-        if (!inputAgent) inputAgent = new InputAgent()
+        await ensureInputAgent()
         if (!(await inputAgent.ping())) return fail('手还没启动：双击 bibao-brain/bin/start-hands.bat', 503)
         const body = await readBody(request)
         const file = path.join(dataDir, 'screens', `look-${Date.now()}.jpg`)
@@ -3840,7 +4174,7 @@ export function apply(ctx, config = {}) {
         const body = await readBody(request)
         const actions = Array.isArray(body.actions) ? body.actions.slice(0, 12) : []
         if (!actions.length) return fail('没有动作', 400)
-        if (!inputAgent) inputAgent = new InputAgent()
+        await ensureInputAgent()
         const alive = await inputAgent.ping()
         if (!alive) return fail('手还没启动：双击 bibao-brain/bin/start-hands.bat', 503)
         const done = []
@@ -3896,7 +4230,7 @@ export function apply(ctx, config = {}) {
       methods: ['GET', 'POST'],
       handler: async (request) => {
         await boot()
-        if (!inputAgent) inputAgent = new InputAgent()
+        await ensureInputAgent()
         const alive = await inputAgent.ping()
         if (!alive) return fail('手还没启动：双击 bibao-brain/bin/start-hands.bat', 503)
         if (request.method === 'POST') {
@@ -4062,6 +4396,7 @@ export function apply(ctx, config = {}) {
       path: '/settings',
       methods: ['POST'],
       handler: async (request) => {
+        await boot()
         const body = await readBody(request)
         if (typeof body.owner?.qq === 'string') {
           const qq = body.owner.qq.trim()
@@ -4076,11 +4411,16 @@ export function apply(ctx, config = {}) {
         }
         if (body.vision && typeof body.vision === 'object' && typeof body.vision.model === 'string' && body.vision.model.trim()) {
           const incomingVendor = vendorById(body.vision.vendor || settings.vision.vendor)
+          const hasDshProvider = Boolean(
+            typeof body.vision.provider === 'string' ? body.vision.provider.trim() : settings.vision.provider,
+          )
           const visionDirect = Boolean(
             (body.vision.baseURL || settings.vision.baseURL || incomingVendor?.baseURL || settings.llm.baseURL) &&
               (body.vision.apiKey || settings.vision.apiKey || incomingVendor?.apiKey || settings.llm.apiKey),
           )
-          if (!visionDirect && !body.vision.model.trim().includes('/')) return fail('视觉模型名也要写成 provider/model', 400)
+          if (!visionDirect && !hasDshProvider && !body.vision.model.trim().includes('/')) {
+            return fail('视觉模型名也要写成 provider/model', 400)
+          }
         }
         void appendSnowLog({
           at: Date.now(),
@@ -4150,24 +4490,36 @@ export function apply(ctx, config = {}) {
         }
         if (body.vision && typeof body.vision === 'object') {
           if (typeof body.vision.enabled === 'boolean') settings.vision.enabled = body.vision.enabled
-          if (typeof body.vision.vendor === 'string') settings.vision.vendor = body.vision.vendor.trim()
-          if (typeof body.vision.provider === 'string') settings.vision.provider = body.vision.provider.trim()
-          if (typeof body.vision.baseURL === 'string') settings.vision.baseURL = body.vision.baseURL.trim()
+          if (typeof body.vision.vendor === 'string') {
+            settings.vision.vendor = body.vision.vendor.trim()
+            if (settings.vision.vendor) settings.vision.provider = ''
+          }
+          if (typeof body.vision.provider === 'string') {
+            settings.vision.provider = body.vision.provider.trim()
+            if (settings.vision.provider) settings.vision.vendor = ''
+          }
+          if (typeof body.vision.baseURL === 'string') {
+            settings.vision.baseURL = body.vision.baseURL.trim()
+            if (settings.vision.baseURL) settings.vision.provider = ''
+          }
           if (typeof body.vision.apiKey === 'string' && body.vision.apiKey) settings.vision.apiKey = body.vision.apiKey.trim()
-          const visionVendor = vendorById(body.vision.vendor || settings.vision.vendor)
+          const visionVendor = vendorById(settings.vision.vendor)
+          const hasDshProvider = Boolean(settings.vision.provider)
           const visionDirect = Boolean(
-            (body.vision.baseURL || settings.vision.baseURL || visionVendor?.baseURL || settings.llm.baseURL) &&
-              (body.vision.apiKey || settings.vision.apiKey || visionVendor?.apiKey || settings.llm.apiKey),
+            (settings.vision.baseURL || visionVendor?.baseURL || settings.llm.baseURL) &&
+              (settings.vision.apiKey || visionVendor?.apiKey || settings.llm.apiKey),
           )
-          if (typeof body.vision.model === 'string' && body.vision.model.trim()) {
+          if (typeof body.vision.model === 'string') {
             const model = body.vision.model.trim()
-            if (!visionDirect && !model.includes('/')) return fail('视觉模型名也要写成 provider/model', 400)
+            if (model && !visionDirect && !hasDshProvider && !model.includes('/')) {
+              return fail('视觉模型名也要写成 provider/model', 400)
+            }
             settings.vision.model = model
           }
           if (Number.isFinite(Number(body.vision.maxPerHour))) {
             settings.vision.maxPerHour = Math.max(1, Math.min(200, Number(body.vision.maxPerHour)))
           }
-          if (vision) vision = buildVision()
+          vision = buildVision()
         }
         if (body.knowledge && typeof body.knowledge === 'object') {
           await updateKnowledgeSettings(body.knowledge)
@@ -4278,7 +4630,7 @@ export function apply(ctx, config = {}) {
           at: Date.now(),
         }
         if (message.images.length && funnel.get(groupId)?.layer === 'foveal') {
-          void perceiveImage(message)
+          void describeIncomingImages(message)
         }
         if (body.poke) {
           await handleSnowEvent({
@@ -4302,10 +4654,11 @@ export function apply(ctx, config = {}) {
       path: '/snowluma/test-ws',
       methods: ['POST'],
       handler: async (request) => {
+        await boot()
         const body = await readBody(request)
         const cfg = snow.cfg ?? (await loadSnowConfig()) ?? {}
-        const wsUrl = String(body.wsUrl ?? cfg.wsUrl ?? '')
-        const wsToken = String(body.wsToken ?? cfg.wsToken ?? '')
+        const wsUrl = String(body.wsUrl || cfg.wsUrl || '').trim()
+        const wsToken = String(body.wsToken || cfg.wsToken || '').trim()
         const result = await probeWs(wsUrl, wsToken, 4000)
         return json({ ...result, wsUrl })
       },
@@ -4333,50 +4686,16 @@ export function apply(ctx, config = {}) {
       path: '/snowluma/toggle',
       methods: ['POST'],
       handler: async (request) => {
+        await boot()
         const body = await readBody(request)
         if (typeof body.enabled === 'boolean') settings.snowluma.enabled = body.enabled
         if (typeof body.sendEnabled === 'boolean') settings.snowluma.sendEnabled = body.sendEnabled
         try {
           await mkdir(dataDir, { recursive: true })
-          await writeFile(
-            settingsFile,
-            JSON.stringify({
-              useLlm: settings.useLlm,
-              snowluma: {
-                enabled: settings.snowluma.enabled,
-                sendEnabled: settings.snowluma.sendEnabled,
-                allowGroups: settings.snowluma.allowGroups,
-                allowPrivate: settings.snowluma.allowPrivate,
-                pokeReact: settings.snowluma.pokeReact,
-                pokeReply: settings.snowluma.pokeReply,
-                pokeAnyGroup: settings.snowluma.pokeAnyGroup,
-                pokeBack: settings.snowluma.pokeBack,
-                recallEnabled: settings.snowluma.recallEnabled === true,
-                stickers: settings.snowluma.stickers !== false,
-                selfId: settings.snowluma.selfId ?? '',
-                maxReplyChars: settings.snowluma.maxReplyChars,
-                httpBase: settings.snowluma.httpBase,
-                httpToken: settings.snowluma.httpToken,
-                wsUrl: settings.snowluma.wsUrl,
-                wsToken: settings.snowluma.wsToken,
-                wsMode: settings.snowluma.wsMode,
-                wsServer: settings.snowluma.wsServer,
-              },
-              llm: settings.llm,
-              tuning: settings.tuning,
-              growth: settings.growth,
-              outreach: settings.outreach,
-              vision: settings.vision,
-              autoSense: settings.autoSense,
-              knowledge: settings.knowledge,
-              owner: settings.owner,
-            }),
-            'utf8',
-          )
+          await writeFile(settingsFile, JSON.stringify(persistedSettings()), 'utf8')
         } catch {
           /* 设置写不进去也不阻断 */
         }
-        await boot()
         if (settings.snowluma.enabled) await startSnow()
         else stopSnow()
         return json({ snow: snapshot().snow })
@@ -4546,9 +4865,8 @@ export function apply(ctx, config = {}) {
       return
     }
     const suffix = url.pathname.replace(/^\/api\/bibao/, '') || '/'
-    const route = routes.find(
-      (item) => item.path === suffix && item.methods.includes(req.method === 'POST' ? 'POST' : 'GET'),
-    )
+    const method = ['GET', 'POST', 'DELETE'].includes(req.method) ? req.method : 'GET'
+    const route = routes.find((item) => item.path === suffix && item.methods.includes(method))
     if (!route) {
       res.writeHead(404, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ error: `no route ${req.method} ${suffix}` }))
@@ -4560,9 +4878,9 @@ export function apply(ctx, config = {}) {
     const body = Buffer.concat(chunks).toString('utf8') || url.searchParams.get('payload') || ''
     // 查询串必须带上：/snowluma/simulate?send=1 这类开关就靠它
     const request = new Request(`http://127.0.0.1${url.pathname}${url.search}`, {
-      method: req.method,
+      method,
       headers: { 'content-type': 'application/json' },
-      ...(req.method === 'POST' ? { body: body || '{}' } : {}),
+      ...(method === 'POST' || method === 'DELETE' ? { body: body || '{}' } : {}),
     })
     try {
       const response = await route.handler(request)
@@ -4631,6 +4949,10 @@ export function apply(ctx, config = {}) {
       stopSnow()
       if (autoSenseTimer) clearInterval(autoSenseTimer)
       autoSenseTimer = null
+      if (handsTimer) clearInterval(handsTimer)
+      handsTimer = null
+      if (outreachTimer) clearInterval(outreachTimer)
+      outreachTimer = null
       autoSenseController?.abort()
       await distillationJobs.dispose().catch((error) => console.warn('[bibao] distill cleanup failed:', error?.message))
       store?.close()

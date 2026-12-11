@@ -9,6 +9,7 @@ import { estimateTokens } from './usage.js'
 import { parseDirectReply } from './distill-direct-response.js'
 import { directReasoningProtocol, directGenerationOptions } from './distill-direct-options.js'
 import { DEFAULT_MODEL_TIMEOUT_MS, modelTimeout, normalizeModelAbort } from './llm-control.js'
+import { redactText } from './redact.js'
 
 export async function chatCompletion({
   baseURL,
@@ -55,14 +56,23 @@ export async function chatCompletion({
       }),
       signal: controller.signal,
     })
-    const text = await response.text()
+    const text = (await response.text()).slice(0, 4 * 1024 * 1024)
+    const scrub = (s) => redactText(String(s ?? '').split(String(apiKey)).join('[密钥已隐藏]'))
     if (!response.ok) {
-      const error = new Error(`LLM HTTP ${response.status}: ${text.split(String(apiKey)).join('[密钥已隐藏]').slice(0, 160)}`)
+      const error = new Error(`LLM HTTP ${response.status}: ${scrub(text).slice(0, 160)}`)
       if ([400,422].includes(response.status)) error.code='LLM_REQUEST_REJECTED'
       if ([400,422].includes(response.status) && /reasoning[_ -]?effort|unsupported.*reasoning/i.test(text)) { error.code='LLM_REASONING_UNSUPPORTED';error.message='当前端点不接受所选思考强度，请选择模型默认或该端点支持的强度' }
       throw error
     }
-    const {reply,data} = parseDirectReply(text,{strictFinal:Boolean(stream)})
+    let parsed
+    try {
+      parsed = parseDirectReply(text,{strictFinal:Boolean(stream)})
+    } catch (parseErr) {
+      const cleanErr = new Error(scrub(parseErr?.message ?? parseErr))
+      if (parseErr?.code) cleanErr.code = parseErr.code
+      throw cleanErr
+    }
+    const {reply,data} = parsed
     const usage = data?.usage ?? data?.choices?.[0]?.usage ?? null
     const cacheRead =
       Number(

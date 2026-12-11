@@ -53,6 +53,56 @@ check('只读适配器永远不能动作', readonly.ok === false && readonly.rea
 const audit = open.snapshot().audit
 check('动作留审计', audit.some((item) => item.kind === 'act' && item.ok === true), `audit=${audit.length}`)
 
+// 动作超时取消 + 失败自动回滚 + 错误脱敏
+const guarded = new BciHub({ policy: { actuation: true, requireConfirmation: true, maxActionsPerMin: 10 } })
+let rolledBack = 0
+guarded.register(
+  handsAdapter({
+    'pointer.slow': async (_action, { signal }) => {
+      await new Promise((resolve, reject) => {
+        const t = setTimeout(resolve, 400)
+        signal?.addEventListener('abort', () => {
+          clearTimeout(t)
+          reject(new Error('aborted'))
+        }, { once: true })
+      })
+      return { ok: true }
+    },
+    'pointer.fail': async () => {
+      throw new Error('boom Authorization: Bearer sk-1234567890abcdefghij')
+    },
+  }),
+)
+const timedOut = await guarded.act('hands', { type: 'pointer.slow' }, { confirmed: true, timeoutMs: 60 })
+check('act() 超时会中止并记录 act-timeout', timedOut.ok === false && timedOut.reason === 'act-timeout', JSON.stringify(timedOut))
+
+const failedAct = await guarded.act(
+  'hands',
+  { type: 'pointer.fail' },
+  {
+    confirmed: true,
+    intent: {
+      reason: '点击确认按钮',
+      target: 'btn-ok',
+      rollback: async () => {
+        rolledBack += 1
+        return { restored: true }
+      },
+    },
+  },
+)
+const lastAudit = guarded.snapshot().audit.at(-1)
+check(
+  'act() 失败时自动执行 intent.rollback 并脱敏审计报错',
+  failedAct.ok === false &&
+    failedAct.rollbackOk === true &&
+    rolledBack === 1 &&
+    !String(failedAct.error).includes('sk-1234567890') &&
+    lastAudit?.rollbackOk === true &&
+    lastAudit?.intent?.reason === '点击确认按钮',
+  JSON.stringify({ failedAct, lastAudit }),
+)
+
 for (const item of results) console.log(`${item.ok ? 'PASS' : 'FAIL'}  ${item.name}  —  ${item.detail}`)
 const failed = results.filter((item) => !item.ok).length
 console.log(`\n${results.length - failed}/${results.length} 通过`)

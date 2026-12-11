@@ -25,11 +25,13 @@ export function wsUrlWithToken(url, token) {
   }
 }
 
+const SYSTEM_SENDERS = new Set(['2854196310']) // QQ 管家等系统号
+
 function unescapeCq(value) {
   return value.replace(/&#91;|&#93;|&#44;|&amp;/g, entity => ({ '&#91;': '[', '&#93;': ']', '&#44;': ',', '&amp;': '&' })[entity])
 }
 
-function messageSegments(message) {
+export function messageSegments(message) {
   if (Array.isArray(message)) return message
   if (typeof message !== 'string') return []
   const segments = []
@@ -49,6 +51,20 @@ function messageSegments(message) {
   }
   addText(message.slice(offset))
   return segments
+}
+
+export function buildOutgoingSegments(text, imageFile = '', { replyTo = '', atUserId = '' } = {}) {
+  const cleaned = typeof text === 'string' ? text.trim() : ''
+  const img = typeof imageFile === 'string' ? imageFile.trim() : ''
+  if (!cleaned && !img) return []
+  const message = []
+  const reply = String(replyTo ?? '').trim()
+  const at = String(atUserId ?? '').trim()
+  if (reply) message.push({ type: 'reply', data: { id: reply } })
+  if (at) message.push({ type: 'at', data: { qq: at } })
+  if (cleaned) message.push({ type: 'text', data: { text: cleaned } })
+  if (img) message.push({ type: 'image', data: { file: img } })
+  return message
 }
 
 export class SnowlumaBridge {
@@ -77,7 +93,8 @@ export class SnowlumaBridge {
     this.stats = { events: 0, messages: 0, sent: 0, deleted: 0, errors: 0, lastEventAt: 0 }
   }
 
-  async call(action, params = {}, timeoutMs) {
+  async call(action, params = {}, timeoutMs = 15_000) {
+    const limit = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? Number(timeoutMs) : 15_000
     const response = await fetch(`${this.httpBase}/${action}`, {
       method: 'POST',
       headers: {
@@ -85,7 +102,7 @@ export class SnowlumaBridge {
         ...(this.httpToken ? { authorization: `Bearer ${this.httpToken}` } : {}),
       },
       body: JSON.stringify(params),
-      signal: timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined,
+      signal: AbortSignal.timeout(limit),
     })
     const text = await response.text()
     let data = null
@@ -117,22 +134,30 @@ export class SnowlumaBridge {
 
   _open() {
     if (this.closed) return
+    if (this.socket) {
+      try { this.socket.close() } catch { /* ignore */ }
+      this.socket = null
+    }
+    let sock
     try {
-      this.socket = new WebSocket(wsUrlWithToken(this.wsUrl, this.wsToken), {
+      sock = new WebSocket(wsUrlWithToken(this.wsUrl, this.wsToken), {
         headers: this.wsToken ? { Authorization: `Bearer ${this.wsToken}` } : {},
       })
+      this.socket = sock
     } catch (error) {
       this._scheduleReconnect(error)
       return
     }
 
-    this.socket.addEventListener('open', () => {
+    sock.addEventListener('open', () => {
+      if (this.socket !== sock) return
       this.retry = 0
       this.onStatus({ connected: true, at: Date.now() })
       this.logger('snowluma ws connected')
     })
 
-    this.socket.addEventListener('message', (event) => {
+    sock.addEventListener('message', (event) => {
+      if (this.socket !== sock) return
       if (typeof event.data !== 'string') return
       this.stats.events += 1
       this.stats.lastEventAt = Date.now()
@@ -150,12 +175,14 @@ export class SnowlumaBridge {
       }
     })
 
-    this.socket.addEventListener('close', (event) => {
+    sock.addEventListener('close', (event) => {
+      if (this.socket !== sock) return
+      this.socket = null
       this.onStatus({ connected: false, at: Date.now(), code: event.code })
       this._scheduleReconnect(new Error(`ws closed ${event.code}`))
     })
 
-    this.socket.addEventListener('error', () => {
+    sock.addEventListener('error', () => {
       // close 事件随后到达，重连在那里统一处理
     })
   }
@@ -199,10 +226,63 @@ export class SnowlumaBridge {
       const url = [data.url, data.file, marketUrl].find((value) => typeof value === 'string' && value.length <= 4096 && /^https?:\/\//i.test(value)) ?? ''
       const fileId = [data.file_id, data.file].find((value) => typeof value === 'string' && /^[\w.+=-]{1,200}$/.test(value) && !value.includes('..')) ?? ''
       const marked = segment.type === 'mface' || Boolean(emojiId) || String(data.sub_type ?? data.subType) === '1' || /^\[(?:动画表情|自定义表情|表情包)\]$/.test(summary)
+      if (!url && !fileId) continue
       images.push({ url, fileId, marked, summary })
       if (images.length >= 3) break
     }
     return images
+  }
+
+  static filesOf(message) {
+    if (!Array.isArray(message)) return []
+    const files = []
+    for (const segment of message) {
+      if (segment?.type !== 'file') continue
+      const data = segment.data ?? {}
+      const name = String(data.name ?? data.file_name ?? data.file ?? '').trim().slice(0, 120)
+      const fileId = String(data.file_id ?? '').trim().slice(0, 200)
+      const url = typeof data.url === 'string' && /^https?:\/\//i.test(data.url) ? data.url.slice(0, 2048) : ''
+      if (name || fileId || url) files.push({ name: name || '文件', fileId, url })
+      if (files.length >= 3) break
+    }
+    return files
+  }
+
+  static recordsOf(message) {
+    if (!Array.isArray(message)) return []
+    const records = []
+    for (const segment of message) {
+      if (segment?.type !== 'record') continue
+      const data = segment.data ?? {}
+      const file = String(data.file ?? data.file_id ?? '').trim().slice(0, 260)
+      const url = typeof data.url === 'string' && /^https?:\/\//i.test(data.url) ? data.url.slice(0, 2048) : ''
+      if (file || url) records.push({ file, url })
+      if (records.length >= 2) break
+    }
+    return records
+  }
+
+  static replyIdOf(message) {
+    if (!Array.isArray(message)) return ''
+    for (const segment of message) {
+      if (segment?.type === 'reply') {
+        const id = String(segment?.data?.id ?? '').trim()
+        if (id) return id
+      }
+    }
+    return ''
+  }
+
+  static forwardIdsOf(message) {
+    if (!Array.isArray(message)) return []
+    const ids = []
+    for (const segment of message) {
+      if (segment?.type !== 'forward') continue
+      const id = String(segment?.data?.id ?? segment?.data?.resid ?? '').trim()
+      if (id && !ids.includes(id)) ids.push(id)
+      if (ids.length >= 3) break
+    }
+    return ids
   }
 
   static textOf(message) {
@@ -215,7 +295,12 @@ export class SnowlumaBridge {
         if (segment.type === 'at') return `@${segment.data?.qq ?? ''}`
         if (segment.type === 'face' || segment.type === 'mface') return '[表情]'
         if (segment.type === 'image') return '[图片]'
-        if (segment.type === 'reply') return ''
+        if (segment.type === 'record') return '[语音]'
+        if (segment.type === 'file') {
+          const name = String(segment.data?.name ?? segment.data?.file_name ?? segment.data?.file ?? '').trim().slice(0, 60)
+          return name ? `[发了文件：${name}]` : '[文件]'
+        }
+        if (segment.type === 'reply' || segment.type === 'forward') return ''
         return ''
       })
       .join('')
@@ -224,14 +309,19 @@ export class SnowlumaBridge {
   /** 统一事件形状，供 Host 判断。 */
   static normalize(event, selfId) {
     if (!event || event.post_type !== 'message' || !['group', 'private'].includes(event.message_type)) return null
+    const me = String(selfId || event.self_id || '').trim()
     const senderId = String(event.user_id ?? '')
-    if (!senderId || senderId === String(selfId)) return null
+    if (!senderId || (me && senderId === me) || SYSTEM_SENDERS.has(senderId)) return null
     const senderName =
       event.sender?.card || event.sender?.nickname || event.sender?.name || senderId
     const message = messageSegments(event.message)
     const images = SnowlumaBridge.imagesOf(message)
+    const files = SnowlumaBridge.filesOf(message)
+    const records = SnowlumaBridge.recordsOf(message)
+    const replyId = SnowlumaBridge.replyIdOf(message)
+    const forwardIds = SnowlumaBridge.forwardIdsOf(message)
     const text = SnowlumaBridge.textOf(message).trim()
-    if (!text && images.length === 0) return null
+    if (!text && images.length === 0 && files.length === 0 && records.length === 0 && !replyId && forwardIds.length === 0) return null
     const group = event.message_type === 'group'
     if (group && !event.group_id) return null
     return {
@@ -240,18 +330,31 @@ export class SnowlumaBridge {
       groupName: '',
       senderId,
       senderName,
-      text: text || (images.length ? '[图片]' : ''),
+      text:
+        text ||
+        (images.length
+          ? '[图片]'
+          : records.length
+            ? '[语音]'
+            : files.length
+              ? `[发了文件：${files[0].name}]`
+              : forwardIds.length
+                ? '[转发消息]'
+                : ''),
       images,
-      atMe: group && message.some((segment) => segment?.type === 'at' && String(segment?.data?.qq ?? '') === String(selfId)),
+      files,
+      records,
+      replyId,
+      forwardIds,
+      atMe: Boolean(me) && group && message.some((segment) => segment?.type === 'at' && String(segment?.data?.qq ?? '') === me),
       messageId: event.message_id,
       at: Number(event.time ?? 0) * 1000 || Date.now(),
     }
   }
 
-  async sendPrivate(userId, text, imageFile = '') {
-    const message = []
-    if (text) message.push({ type: 'text', data: { text } })
-    if (imageFile) message.push({ type: 'image', data: { file: imageFile } })
+  async sendPrivate(userId, text, imageFile = '', options = {}) {
+    const message = buildOutgoingSegments(text, imageFile, { replyTo: options?.replyTo })
+    if (!message.length) return null
     const data = await this.call('send_private_msg', {
       user_id: Number(userId) || userId,
       message,
@@ -260,14 +363,24 @@ export class SnowlumaBridge {
     return data?.data?.message_id ?? data?.message_id ?? null
   }
 
-  async sendGroup(groupId, text, imageFile = '') {
-    const message = []
-    if (text) message.push({ type: 'text', data: { text } })
-    if (imageFile) message.push({ type: 'image', data: { file: imageFile } })
+  async sendGroup(groupId, text, imageFile = '', options = {}) {
+    const message = buildOutgoingSegments(text, imageFile, options)
+    if (!message.length) return null
     const data = await this.call('send_group_msg', {
       group_id: Number(groupId) || groupId,
       message,
     })
+    this.stats.sent += 1
+    return data?.data?.message_id ?? data?.message_id ?? null
+  }
+
+  async sendRecord(targetId, file, { group = false } = {}) {
+    const cleanFile = String(file ?? '').trim()
+    if (!cleanFile) return null
+    const message = [{ type: 'record', data: { file: cleanFile } }]
+    const data = group
+      ? await this.call('send_group_msg', { group_id: Number(targetId) || targetId, message })
+      : await this.call('send_private_msg', { user_id: Number(targetId) || targetId, message })
     this.stats.sent += 1
     return data?.data?.message_id ?? data?.message_id ?? null
   }

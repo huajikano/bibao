@@ -33,25 +33,19 @@ class Component {
   }
 }
 
+const hookForbidden = (name) => () => {
+  throw new Error(`render-smoke: React hook ${name} is forbidden inside DSH settings panel (dual-React crash hazard)`)
+}
 const React = {
   createElement,
   Component,
   Fragment: Symbol('fragment'),
-  useState(initial) {
-    const value = typeof initial === 'function' ? initial() : initial
-    return [value, () => {}]
-  },
-  useEffect() {},
-  useLayoutEffect() {},
-  useRef(value) {
-    return { current: value ?? null }
-  },
-  useCallback(fn) {
-    return fn
-  },
-  useMemo(fn) {
-    return fn()
-  },
+  useState: hookForbidden('useState'),
+  useEffect: hookForbidden('useEffect'),
+  useLayoutEffect: hookForbidden('useLayoutEffect'),
+  useRef: hookForbidden('useRef'),
+  useCallback: hookForbidden('useCallback'),
+  useMemo: hookForbidden('useMemo'),
   memo(fn) {
     return fn
   },
@@ -175,7 +169,27 @@ const snapshot = {
     stats: { received: 1, escalated: 0, mutedIgnored: 0, debounced: 0, transfers: 0 },
     limits: { foveal: 1, peripheral: 3 },
   },
-  settings: { useLlm: false, provider: '', model: '' },
+  settings: { useLlm: true, provider: 'buzzidoo', model: 'deepseek-v4.1-flash' },
+  llm: { enabled: true, lastError: '' },
+  llmConfig: {
+    provider: 'buzzidoo',
+    dshModel: 'deepseek-v4.1-flash',
+    vendor: '',
+    model: '',
+    baseURL: '',
+    vendors: [
+      { id: 'v_demo', name: '中转示例', baseURL: 'https://api.example.invalid/v1', hasKey: true, keyMask: 'sk-***1234', models: ['model-a', 'model-b'] },
+    ],
+    profiles: [
+      { name: 'expression', enabled: true, active: true, dsh: true, provider: 'buzzidoo', model: 'deepseek-v4.1-flash', resolvedModel: 'deepseek-v4.1-flash' },
+      { name: 'cognition', enabled: true, active: true, dsh: false, vendor: 'v_demo', model: 'model-b', resolvedModel: 'model-b' },
+      { name: 'dream', enabled: true, active: true, resolvedModel: 'deepseek-v4.1-flash' },
+    ],
+  },
+  vision: { enabled: true, hasKey: true, provider: 'zcode', model: 'GLM-5.3-Flash', effectiveModel: 'GLM-5.3-Flash', vendor: '' },
+  snow: { connected: true, mode: 'reverse', selfId: '100000001', selfName: '比宝', sendEnabled: true, allowGroups: ['123456'], allowPrivate: true, stickers: true, pokeReact: true, pokeReply: true, pokeBack: false, recallEnabled: false },
+  outreach: { enabled: false },
+  tuning: { memoryStrength: 0.85, talkativeness: 0.75 },
 }
 
 /* ---------- 遍历渲染 ---------- */
@@ -187,6 +201,11 @@ function render(node, path) {
     return
   }
   if (typeof node === 'string' || typeof node === 'number') return
+  if (typeof node === 'object' && !('type' in node)) {
+    failures += 1
+    console.log(`FAIL ${path} plain object rendered as React child: ${JSON.stringify(node).slice(0, 120)}`)
+    return
+  }
   if (typeof node.type === 'function') {
     if (node.type.prototype && typeof node.type.prototype.render === 'function') {
       try {
@@ -228,6 +247,28 @@ for (const tab of ['brain', 'talk', 'memory', 'groups', 'gate', 'settings', 'own
       oneLine: 'x',
       events: [{ age: 1, title: 't', narrative: 'n', valence: 0.2, arousal: 0.5, impact: {} }],
       relations: [],
+    }
+    if (tab === 'suppliers') {
+      instance.state.catalog = {
+        providers: [
+          { provider: 'buzzidoo', displayName: 'Buzzidoo', active: true },
+          { provider: 'zcode', displayName: 'ZCode', active: true },
+          { provider: 'unused_demo', displayName: '未启用示例', active: false },
+        ],
+      }
+      instance.state.supplierModels = {
+        'dsh:buzzidoo': { loading: false, models: [{ id: 'deepseek-v4.1-flash', name: 'deepseek-v4.1-flash' }, 'deepseek-chat'], note: '' },
+        'dsh:zcode': { loading: false, models: [{ id: 'GLM-5.3-Flash', name: 'GLM-5.3-Flash' }], note: '' },
+      }
+      instance.state.supplierTestNote = {
+        'dsh:buzzidoo': { ok: true, text: '已连接，读到 2 个模型' },
+        'custom:v_demo': { ok: false, text: '超时' },
+      }
+      instance.state.assign = {
+        dream: { source: 'custom', id: 'v_demo', model: 'model-b' },
+      }
+      instance.state.vendorFormOpen = true
+      instance.state.supplierShowInactive = true
     }
     render(instance.render(), tab)
     console.log(`OK   tab=${tab}`)

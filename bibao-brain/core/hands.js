@@ -1,4 +1,7 @@
 import { spawn } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -6,13 +9,36 @@ const HERE = path.dirname(fileURLToPath(import.meta.url))
 const SERVER = path.join(HERE, '..', 'bin', 'hands-server.ps1')
 const PORT = 8788
 
-function powershellPath() {
-  // Windows PowerShell 一定在；PowerShell 7（pwsh）不一定装，所以优先 pwsh、找不到就退回 powershell
-  const candidates = [
-    path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
-    'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
-  ]
-  return candidates[0]
+const DEFAULT_DATA_DIR = () => path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'bibao')
+let startingPromise = null
+
+export async function ensureHandsToken(dataDir = DEFAULT_DATA_DIR()) {
+  const fromEnv = String(process.env.BIBAO_HANDS_TOKEN ?? '').trim()
+  if (fromEnv) return fromEnv
+  const dir = dataDir || DEFAULT_DATA_DIR()
+  const tokenFile = path.join(dir, 'hands-token')
+  try {
+    const existing = (await readFile(tokenFile, 'utf8')).trim()
+    if (existing.length >= 16) return existing
+  } catch {
+    /* 尚未生成 */
+  }
+  const token = randomBytes(24).toString('hex')
+  try {
+    await mkdir(dir, { recursive: true })
+    await writeFile(tokenFile, `${token}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+    return token
+  } catch (error) {
+    if (error?.code === 'EEXIST') {
+      try {
+        const existing = (await readFile(tokenFile, 'utf8')).trim()
+        if (existing.length >= 16) return existing
+      } catch {
+        /* 退回内存 token */
+      }
+    }
+    return token
+  }
 }
 
 export async function handsAlive(timeoutMs = 1200) {
@@ -29,20 +55,25 @@ export async function handsAlive(timeoutMs = 1200) {
 /**
  * 启动"手"。之前这里用 spawn('pwsh') 直接把 DSH 带崩过一次：
  * 这台机器没有 pwsh，子进程 error 事件没人接，异常冒到主进程。
- * 现在：用绝对路径的 powershell.exe、detached + ignore stdio、error 事件全接住，
- * 并且绝不 await 它的 stdout —— 它只需要自己活着。
+ * 现在：用绝对路径的 wscript.exe、detached + ignore stdio、error 事件全接住，
+ * 并通过环境变量注入回环鉴权 Token 与截图沙盒目录。
  */
-export function startHands({ log = () => {} } = {}) {
+export function startHands({ log = () => {}, token = '', screensDir = '' } = {}) {
   return new Promise((resolve) => {
     let child
+    let bootTimer = null
     try {
-      // 用 wscript 拉起：窗口样式 0，完全不可见。
-      // 仍然不是 DSH 的直接子进程，所以不会继承宿主那套受限的控制台环境。
       const vbs = path.join(HERE, '..', 'bin', 'hands-hidden.vbs')
+      const env = {
+        ...process.env,
+        ...(token ? { BIBAO_HANDS_TOKEN: String(token) } : {}),
+        ...(screensDir ? { BIBAO_HANDS_SCREENS_DIR: String(screensDir) } : {}),
+      }
       child = spawn('wscript.exe', [vbs, SERVER], {
         detached: true,
-        stdio: ['ignore', 'ignore', 'pipe'],
+        stdio: 'ignore',
         windowsHide: true,
+        env,
       })
     } catch (error) {
       log(`spawn failed: ${error.message}`)
@@ -50,36 +81,40 @@ export function startHands({ log = () => {} } = {}) {
       return
     }
     let settled = false
-    // 把子进程的报错留下来，否则只会看到"没反应"
-    child.stderr?.setEncoding('utf8')
-    child.stderr?.on('data', (chunk) => {
-      const line = String(chunk).trim().slice(0, 200)
-      if (line) log(`stderr ${line}`)
-    })
+    const finish = (ok) => {
+      if (settled) return
+      settled = true
+      if (bootTimer) clearTimeout(bootTimer)
+      bootTimer = null
+      resolve(ok)
+    }
     child.on('error', (error) => {
       log(`spawn error: ${error.message}`)
-      if (!settled) {
-        settled = true
-        resolve(false)
-      }
+      finish(false)
     })
     child.unref()
-    // 给它一点时间绑定端口，然后探活
-    setTimeout(async () => {
+    bootTimer = setTimeout(async () => {
       const ok = await handsAlive(3000)
       log(ok ? 'hands started' : 'hands did not answer')
-      if (!settled) {
-        settled = true
-        resolve(ok)
-      }
+      finish(ok)
     }, 6000)
+    if (typeof bootTimer.unref === 'function') bootTimer.unref()
   })
 }
 
-/** 没起就起，起过就什么都不做。 */
-export async function ensureHands({ log = () => {} } = {}) {
+/** 没起就起，起过就什么都不做；并发启动自动去重。 */
+export async function ensureHands({ log = () => {}, dataDir = '', token = '', screensDir = '' } = {}) {
   if (await handsAlive()) return true
-  return startHands({ log })
+  if (startingPromise) return startingPromise
+  const dir = dataDir || DEFAULT_DATA_DIR()
+  startingPromise = (async () => {
+    const resolvedToken = token || (await ensureHandsToken(dir))
+    const resolvedScreens = screensDir || path.join(dir, 'screens')
+    return startHands({ log, token: resolvedToken, screensDir: resolvedScreens })
+  })().finally(() => {
+    startingPromise = null
+  })
+  return startingPromise
 }
 
 export { PORT }

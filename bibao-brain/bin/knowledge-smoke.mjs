@@ -32,6 +32,17 @@ check('不会把整篇文档直接倒进去', prompt.length < 1200, String(promp
 const imported = await kb.importText({ name: '宠物.md', text: '比宝养过一只叫年糕的猫。' })
 check('可以导入新知识', imported.files >= 3 && kb.search('年糕').length > 0, JSON.stringify(imported))
 
+await kb.importText({
+  name: '杂记.md',
+  text: '# 随便记记\n\n我们今天我们今天我们今天都是这样觉得的，其实没什么特别的。\n\n## 偏头痛\n\n偏头痛发作的时候需要关灯休息，少看蓝光屏幕。\n',
+})
+const hybrid = kb.search('今天我们偏头痛怎么办', { limit: 2 })
+check(
+  '混合检索抗停用词干扰优先命中稀有关键词',
+  hybrid.length > 0 && hybrid[0].text.includes('偏头痛'),
+  JSON.stringify(hybrid.map((item) => [item.title, item.score])),
+)
+
 let enabled = true
 const adapter = knowledgeAdapter({
   enabled: () => enabled,

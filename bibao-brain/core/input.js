@@ -3,22 +3,44 @@
  *
  * 刻意不在插件进程里 spawn 任何子进程——上次那样做直接把 DSH 主进程带崩了。
  * 现在改成：你自己启动一个独立的小服务（bin/start-hands.bat），插件通过
- * 127.0.0.1 的 HTTP 跟它说话。插件没权限、服务没起，都只是"手不可用"。
+ * 127.0.0.1 的 HTTP 跟它说话，并携带本机回环鉴权 Token。
  */
+
+import { safeErrorMessage } from './redact.js'
 
 const DEFAULT_BASE = 'http://127.0.0.1:8788'
 
 export class InputAgent {
-  constructor({ baseURL = DEFAULT_BASE, log = () => {} } = {}) {
+  constructor({ baseURL = DEFAULT_BASE, token = '', log = () => {} } = {}) {
     this.baseURL = String(baseURL).replace(/\/+$/, '')
+    this.token = String(token || process.env.BIBAO_HANDS_TOKEN || '').trim()
     this.log = log
     this.lastError = ''
   }
 
+  setToken(token = '') {
+    this.token = String(token ?? '').trim()
+  }
+
+  _headers(extra = {}) {
+    return {
+      ...extra,
+      ...(this.token
+        ? {
+            'x-bibao-hands-token': this.token,
+            authorization: `Bearer ${this.token}`,
+          }
+        : {}),
+    }
+  }
+
   async request(pathname, options = {}, timeoutMs = 5000) {
+    const timeoutSig = AbortSignal.timeout(timeoutMs)
+    const signal = options.signal ? AbortSignal.any([options.signal, timeoutSig]) : timeoutSig
     const res = await fetch(`${this.baseURL}${pathname}`, {
       ...options,
-      signal: AbortSignal.timeout(timeoutMs),
+      headers: this._headers(options.headers ?? {}),
+      signal,
     })
     const text = await res.text()
     let data = null
@@ -28,7 +50,7 @@ export class InputAgent {
       data = null
     }
     if (!res.ok || !data || data.ok === false) {
-      throw new Error(data?.error ?? `手部代理返回 ${res.status}`)
+      throw new Error(safeErrorMessage(data?.error ?? `手部代理返回 ${res.status}`, 160))
     }
     return data
   }
@@ -38,7 +60,7 @@ export class InputAgent {
       const data = await this.request('/health', {}, 2000)
       return Boolean(data?.ok)
     } catch (error) {
-      this.lastError = String(error?.message ?? error)
+      this.lastError = safeErrorMessage(error, 160)
       return false
     }
   }

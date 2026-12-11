@@ -74,6 +74,7 @@ dsh plugin add https://github.com/huajikano/bibao/releases/latest/download/bibao
 
 | Tag | 内容 |
 | --- | --- |
+| [`v1.0.0`](https://github.com/huajikano/bibao/releases/tag/v1.0.0) | 感官、嘴、手、工业级外设工程与设置/供应商页重构（仅 snowluma、零外部依赖）：QQ 引用/合并转发递归感知、反向 WS 分片重组、私聊/引用图单次视觉协同、会话串行锁与群聊克制引用、统一凭证脱敏与日志轮转、视觉流式校验/SSRF 防护/401 冷却、手部回环鉴权与截图沙盒、BciHub 动作超时回滚、BM25+向量混合翻书检索；修复多处供应商分配、视觉切源与全链路审计安全缺陷，新增供应商连通测试与「设置 → 比宝」分组紧凑界面；54 套回归 + 21 项拟人检查全部通过 |
 | [`v0.19.4`](https://github.com/huajikano/bibao/releases/tag/v0.19.4) | 全面审计修复：视觉输入大小与格式校验、设置原子校验、控制台 Cookie 鉴权、敏感配置不进 URL、BCI 诊断间隔实时同步；48 套回归保持通过 |
 | [`v0.19.3`](https://github.com/huajikano/bibao/releases/tag/v0.19.3) | 思考强度按模型声明能力发送（修 UNSUPPORTED_REASONING_EFFORT 降级）；供应商页按逻辑分配 + 来源搜索；修「读取模型」白屏 |
 | [`v0.19.0`](https://github.com/huajikano/bibao/releases/tag/v0.19.0) | 视觉模型可直接用 DSH 已登录模型（图片经附件交给 llm.stream），一个下拉切换；独立供应商页；模型解析容错与上游错误透传 |

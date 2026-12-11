@@ -10,7 +10,15 @@
  */
 
 import { createServer } from 'node:http'
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
+import { buildOutgoingSegments } from './snowluma.js'
+
+function tokensEqual(a, b) {
+  const bufA = Buffer.from(String(a ?? ''), 'utf8')
+  const bufB = Buffer.from(String(b ?? ''), 'utf8')
+  if (bufA.length !== bufB.length) return false
+  return bufA.length === 0 ? true : timingSafeEqual(bufA, bufB)
+}
 
 const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 const MAX_FRAME = 8 * 1024 * 1024
@@ -32,6 +40,9 @@ class WsPeer {
     this.onClose = onClose
     this.logger = logger
     this.buffer = Buffer.alloc(0)
+    this.fragOpcode = 0
+    this.fragParts = []
+    this.fragBytes = 0
     this.closed = false
     socket.on('data', (chunk) => this._feed(chunk))
     socket.on('close', () => this._closed())
@@ -44,15 +55,24 @@ class WsPeer {
   _closed() {
     if (this.closed) return
     this.closed = true
+    this.buffer = Buffer.alloc(0)
+    this._resetFrag()
     this.onClose?.()
   }
 
   _feed(chunk) {
+    if (this.closed || !chunk?.length) return
     this.buffer = Buffer.concat([this.buffer, chunk])
-    while (this.buffer.length >= 2) {
+    while (!this.closed && this.buffer.length >= 2) {
       const b0 = this.buffer[0]
       const b1 = this.buffer[1]
+      const fin = Boolean(b0 & 0x80)
+      const rsv = b0 & 0x70
       const opcode = b0 & 0x0f
+      if (rsv !== 0) {
+        this.close(1002, true)
+        return
+      }
       const isMasked = Boolean(b1 & 0x80)
       let length = b1 & 0x7f
       let offset = 2
@@ -64,14 +84,14 @@ class WsPeer {
         if (this.buffer.length < 10) return
         const big = this.buffer.readBigUInt64BE(2)
         if (big > BigInt(MAX_FRAME)) {
-          this.close(1009)
+          this.close(1009, true)
           return
         }
         length = Number(big)
         offset = 10
       }
       if (length > MAX_FRAME) {
-        this.close(1009)
+        this.close(1009, true)
         return
       }
       let mask = null
@@ -84,28 +104,76 @@ class WsPeer {
       let payload = this.buffer.slice(offset, offset + length)
       if (mask) payload = masked(payload, mask)
       this.buffer = this.buffer.slice(offset + length)
-      this._frame(opcode, payload)
+      this._frame(opcode, fin, payload)
     }
   }
 
-  _frame(opcode, payload) {
+  _resetFrag() {
+    this.fragOpcode = 0
+    this.fragParts = []
+    this.fragBytes = 0
+  }
+
+  _frame(opcode, fin, payload) {
+    // 控制帧（close/ping/pong）按 RFC 6455 必须 FIN=1 且载荷 <= 125 字节，可插播在分片之间
+    if (opcode >= 0x8) {
+      if (!fin || payload.length > 125) {
+        this.close(1002, true)
+        return
+      }
+      if (opcode === 0x8) {
+        this.close(1000)
+        return
+      }
+      if (opcode === 0x9) {
+        this._sendFrame(0xa, payload)
+        return
+      }
+      if (opcode === 0xa) return
+      this.close(1002, true)
+      return
+    }
+
     if (opcode === 0x1) {
-      this.onMessage?.(payload.toString('utf8'))
+      if (this.fragOpcode !== 0) {
+        this.close(1002, true)
+        return
+      }
+      if (fin) {
+        this.onMessage?.(payload.toString('utf8'))
+        return
+      }
+      this.fragOpcode = 0x1
+      this.fragParts = [payload]
+      this.fragBytes = payload.length
       return
     }
-    if (opcode === 0x8) {
-      this.close(1000)
-      return
+
+    if (opcode === 0x0) {
+      if (this.fragOpcode !== 0x1) {
+        this.close(1002, true)
+        return
+      }
+      if (this.fragBytes + payload.length > MAX_FRAME) {
+        this._resetFrag()
+        this.close(1009, true)
+        return
+      }
+      this.fragParts.push(payload)
+      this.fragBytes += payload.length
+      if (fin) {
+        const merged = Buffer.concat(this.fragParts, this.fragBytes).toString('utf8')
+        this._resetFrag()
+        this.onMessage?.(merged)
+      }
     }
-    if (opcode === 0x9) {
-      this._sendFrame(0xa, payload)
-      return
-    }
-    // 0x0 continuation / 0xa pong：OneBot 文本消息够用，忽略
   }
 
-  _sendFrame(opcode, payload) {
-    if (this.closed || this.socket.destroyed) return
+  _sendFrame(opcode, payload, { throwOnClosed = false } = {}) {
+    if (this.closed || this.socket.destroyed) {
+      if (throwOnClosed) throw new Error('reverse ws peer closed')
+      return false
+    }
     const body = Buffer.isBuffer(payload) ? payload : Buffer.from(String(payload))
     let header
     if (body.length < 126) {
@@ -123,23 +191,29 @@ class WsPeer {
     }
     try {
       this.socket.write(Buffer.concat([header, body]))
+      return true
     } catch (error) {
       this.logger(`reverse ws write failed: ${error?.message ?? error}`)
+      if (throwOnClosed) throw error
+      return false
     }
   }
 
   send(text) {
-    this._sendFrame(0x1, text)
+    this._sendFrame(0x1, text, { throwOnClosed: true })
   }
 
-  close(code = 1000) {
+  close(code = 1000, hard = false) {
     if (this.closed) return
     const payload = Buffer.alloc(2)
     payload.writeUInt16BE(code, 0)
     this._sendFrame(0x8, payload)
     this.closed = true
+    this.buffer = Buffer.alloc(0)
+    this._resetFrag()
     try {
-      this.socket.end()
+      if (hard) this.socket.destroy()
+      else this.socket.end()
     } catch {
       /* 已经断开 */
     }
@@ -175,56 +249,79 @@ export class OneBotWsServer {
   }
 
   async listen() {
-    if (this.server) return this
-    this.server = createServer((req, res) => {
+    if (this.server && this.server.listening) return this
+    if (this._listening) return this._listening
+    const srv = createServer((req, res) => {
       res.writeHead(426, { 'content-type': 'text/plain; charset=utf-8', upgrade: 'websocket' })
       res.end('WebSocket upgrade required')
     })
-    this.server.on('upgrade', (req, socket, head) => this._upgrade(req, socket, head))
-    await new Promise((resolve, reject) => {
+    srv.on('upgrade', (req, socket, head) => this._upgrade(req, socket, head))
+    this._listening = new Promise((resolve, reject) => {
       const onError = (error) => {
-        this.server?.off('error', onError)
+        srv.off('error', onError)
+        this._listening = null
+        try { srv.close() } catch { /* ignore */ }
         reject(error)
       }
-      this.server.once('error', onError)
-      this.server.listen(this.port, this.host, () => {
-        this.server.off('error', onError)
-        const address = this.server.address()
+      srv.once('error', onError)
+      srv.listen(this.port, this.host, () => {
+        srv.off('error', onError)
+        this.server = srv
+        this._listening = null
+        const address = srv.address()
         if (address && typeof address === 'object' && address.port) this.port = address.port
         this.logger(`reverse ws listening ws://${this.host}:${this.port}${this.path}`)
-        resolve()
+        resolve(this)
       })
     })
-    return this
+    return this._listening
   }
 
   _upgrade(req, socket, head) {
-    const url = new URL(req.url ?? '/', 'http://localhost')
-    if (url.pathname !== this.path) {
-      socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n')
+    const onPreError = (error) => {
+      this.logger(`reverse ws handshake error: ${error?.message ?? error}`)
+      try { socket.destroy() } catch { /* ignore */ }
+    }
+    socket.on('error', onPreError)
+    let url
+    try {
+      url = new URL(req.url ?? '/', 'http://localhost')
+    } catch {
+      try { socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n') } catch { /* ignore */ }
       socket.destroy()
       return
     }
-    if (this.token && tokenOf(req, url) !== this.token) {
-      socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n')
+    if (url.pathname !== this.path) {
+      try { socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n') } catch { /* ignore */ }
+      socket.destroy()
+      return
+    }
+    if (this.token && !tokensEqual(tokenOf(req, url), this.token)) {
+      try { socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n') } catch { /* ignore */ }
       socket.destroy()
       return
     }
     const key = req.headers['sec-websocket-key']
     if (!key) {
-      socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n')
+      try { socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n') } catch { /* ignore */ }
       socket.destroy()
       return
     }
-    socket.write(
-      [
-        'HTTP/1.1 101 Switching Protocols',
-        'Upgrade: websocket',
-        'Connection: Upgrade',
-        `Sec-WebSocket-Accept: ${acceptKey(key)}`,
-        '\r\n',
-      ].join('\r\n'),
-    )
+    try {
+      socket.write(
+        [
+          'HTTP/1.1 101 Switching Protocols',
+          'Upgrade: websocket',
+          'Connection: Upgrade',
+          `Sec-WebSocket-Accept: ${acceptKey(key)}`,
+          '\r\n',
+        ].join('\r\n'),
+      )
+    } catch {
+      socket.destroy()
+      return
+    }
+    socket.off('error', onPreError)
     if (this.peer) this.peer.close(1000)
     const peer = new WsPeer(socket, {
       onMessage: (text) => this._message(text),
@@ -232,10 +329,10 @@ export class OneBotWsServer {
       logger: this.logger,
     })
     this.peer = peer
-    if (head?.length) peer._feed(head)
     this.onStatus({ connected: true, at: Date.now() })
     for (const waiter of this.waiters) waiter(peer)
     this.waiters.clear()
+    if (head?.length) peer._feed(head)
   }
 
   _peerClosed(peer) {
@@ -272,17 +369,23 @@ export class OneBotWsServer {
     if (payload?.self_id) this.selfId = String(payload.self_id)
     if (payload?.post_type) {
       this.stats.messages += 1
-      this.onEvent(payload)
+      try {
+        this.onEvent(payload)
+      } catch (error) {
+        this.stats.errors += 1
+        this.logger(`reverse ws event handler failed: ${error?.message ?? error}`)
+      }
     }
   }
 
   waitForPeer(timeoutMs = 12000) {
-    if (this.peer) return Promise.resolve()
+    if (this.peer) return Promise.resolve(this.peer)
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.waiters.delete(done)
         reject(new Error('reverse ws client not connected'))
       }, Math.max(1000, Number(timeoutMs) || 12000))
+      if (typeof timer.unref === 'function') timer.unref()
       const done = (peer) => {
         clearTimeout(timer)
         resolve(peer)
@@ -327,20 +430,29 @@ export class OneBotWsServer {
     return Array.isArray(payload?.data) ? payload.data : []
   }
 
-  async sendPrivate(userId, text, imageFile = '') {
-    const message = []
-    if (text) message.push({ type: 'text', data: { text } })
-    if (imageFile) message.push({ type: 'image', data: { file: imageFile } })
+  async sendPrivate(userId, text, imageFile = '', options = {}) {
+    const message = buildOutgoingSegments(text, imageFile, { replyTo: options?.replyTo })
+    if (!message.length) return null
     const payload = await this.call('send_private_msg', { user_id: Number(userId) || userId, message })
     this.stats.sent += 1
     return payload?.data?.message_id ?? payload?.message_id ?? null
   }
 
-  async sendGroup(groupId, text, imageFile = '') {
-    const message = []
-    if (text) message.push({ type: 'text', data: { text } })
-    if (imageFile) message.push({ type: 'image', data: { file: imageFile } })
+  async sendGroup(groupId, text, imageFile = '', options = {}) {
+    const message = buildOutgoingSegments(text, imageFile, options)
+    if (!message.length) return null
     const payload = await this.call('send_group_msg', { group_id: Number(groupId) || groupId, message })
+    this.stats.sent += 1
+    return payload?.data?.message_id ?? payload?.message_id ?? null
+  }
+
+  async sendRecord(targetId, file, { group = false } = {}) {
+    const cleanFile = String(file ?? '').trim()
+    if (!cleanFile) return null
+    const message = [{ type: 'record', data: { file: cleanFile } }]
+    const payload = group
+      ? await this.call('send_group_msg', { group_id: Number(targetId) || targetId, message })
+      : await this.call('send_private_msg', { user_id: Number(targetId) || targetId, message })
     this.stats.sent += 1
     return payload?.data?.message_id ?? payload?.message_id ?? null
   }

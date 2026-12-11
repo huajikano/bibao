@@ -129,7 +129,11 @@ export class SocialMemory {
     const relation = this.ensure(String(id))
     if (Number.isFinite(Number(patch.intimacy))) relation.intimacy = clamp(Number(patch.intimacy), -100, 100)
     if (Number.isFinite(Number(patch.trust))) relation.trust = clamp(Number(patch.trust), 0, 100)
-    if (Number.isFinite(Number(patch.powerFear))) relation.powerFear = clamp(Number(patch.powerFear), 0, 100)
+    if (Number.isFinite(Number(patch.powerFear))) {
+      const rawPf = Number(patch.powerFear)
+      // 兼容 0–1 引擎量纲与 0–100 百分比旧调用，统一落盘在 [0, 1]
+      relation.powerFear = clamp(rawPf > 1 ? rawPf / 100 : rawPf, 0, 1)
+    }
     if (typeof patch.impression === 'string') relation.impression = patch.impression.slice(0, 80)
     relation.manualAt = Date.now()
     return relation
